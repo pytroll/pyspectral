@@ -443,3 +443,98 @@ def test_check_and_download(tmp_path, version, exp_download):
             download.assert_called()
         else:
             download.assert_not_called()
+
+
+# Synthetic LUTs, small enough to write to a temporary directory in every test.
+
+SYNTH_WAVELENGTHS = np.array([400., 500., 600.])
+SYNTH_AZIMUTHS = np.array([0., 60., 120., 180.])
+
+
+def _synthetic_normalised_reflectance(sun_secants, sat_secants):
+    """Make a smooth 1/cos-normalised reflectance (fraction) on a secant grid."""
+    wvl = SYNTH_WAVELENGTHS[:, None, None, None]
+    sun = np.asarray(sun_secants)[None, :, None, None]
+    azi = SYNTH_AZIMUTHS[None, None, :, None]
+    sat = np.asarray(sat_secants)[None, None, None, :]
+    return (400. / wvl) ** 4 * (0.05 + 0.01 * np.log(sun) + 0.0001 * azi + 0.02 * sat)
+
+
+def _write_secant_lut(path, sun_secants, sat_secants, reflectance, dtype=np.float64):
+    """Write a LUT in the original format: secant axes and a 1/cos-normalised reflectance."""
+    import h5py
+
+    with h5py.File(path, "w") as h5f:
+        h5f["wavelengths"] = SYNTH_WAVELENGTHS.astype(dtype)
+        h5f["sun_zenith_secant"] = np.asarray(sun_secants, dtype=dtype)
+        h5f["azimuth_difference"] = SYNTH_AZIMUTHS.astype(dtype)
+        h5f["satellite_zenith_secant"] = np.asarray(sat_secants, dtype=dtype)
+        refl = h5f.create_dataset("reflectance", data=np.asarray(reflectance, dtype=dtype))
+        refl.attrs["atmosphere"] = "us-standard"
+
+
+@contextlib.contextmanager
+def _rayleigh_with_lut_dir(rayleigh_dir):
+    """Get a Rayleigh object reading ``<rayleigh_dir>/rayleigh_only/rayleigh_lut_us-standard.h5``."""
+    from pyspectral.testing import override_config
+
+    config = {"rsr_dir": str(rayleigh_dir), "rayleigh_dir": str(rayleigh_dir), "download_from_internet": False}
+    with override_config(config):
+        yield rayleigh.Rayleigh("UFO", "ufo", atmosphere="us-standard", aerosol_type="rayleigh_only")
+
+
+def _lut_path(rayleigh_dir):
+    lut_dir = rayleigh_dir / "rayleigh_only"
+    lut_dir.mkdir(parents=True, exist_ok=True)
+    return lut_dir / "rayleigh_lut_us-standard.h5"
+
+
+def _legacy_reflectance(lut_path, sun_zenith, sat_zenith, azidiff, wavelength_index, dtype):
+    """Compute the reflectance the way pyspectral did before the angle-axis LUTs existed."""
+    import h5py
+    from geotiepoints.multilinear import MultilinearInterpolator
+
+    with h5py.File(lut_path, "r") as h5f:
+        sun_sec = h5f["sun_zenith_secant"][:].astype(dtype)
+        sat_sec = h5f["satellite_zenith_secant"][:].astype(dtype)
+        azi = h5f["azimuth_difference"][:].astype(dtype)
+        refl = h5f["reflectance"][wavelength_index].astype(dtype)
+    sun_zenith = np.clip(np.nan_to_num(sun_zenith), 0, np.rad2deg(np.arccos(1. / sun_sec.max())))
+    sat_zenith = np.clip(np.nan_to_num(sat_zenith), 0, np.rad2deg(np.arccos(1. / sat_sec.max())))
+    minterp = MultilinearInterpolator([sun_sec[0], azi[0], sat_sec[0]], [sun_sec[-1], azi[-1], sat_sec[-1]],
+                                      [len(sun_sec), len(azi), len(sat_sec)], dtype=dtype)
+    minterp.set_values(np.atleast_2d(refl.ravel()))
+    res = minterp(np.vstack((1. / np.cos(np.deg2rad(sun_zenith)), 180 - azidiff, 1. / np.cos(np.deg2rad(sat_zenith)))))
+    res *= 100
+    return np.clip(res.reshape(sun_zenith.shape), 0, 100)
+
+
+class TestSecantLUT:
+    """Test that LUTs in the original secant format keep giving the results they always gave."""
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("use_dask", [False, True])
+    def test_get_reflectance_is_unchanged(self, tmp_path, dtype, use_dask):
+        """Test that get_reflectance is bit-identical to the original implementation."""
+        sun_secants = np.linspace(1., 24.75, 20)
+        sat_secants = np.linspace(1., 3., 5)
+        lut_path = _lut_path(tmp_path)
+        _write_secant_lut(lut_path, sun_secants, sat_secants,
+                          _synthetic_normalised_reflectance(sun_secants, sat_secants))
+        rng = np.random.default_rng(0)
+        sun_zenith = rng.uniform(0, 100, 500).astype(dtype)
+        sun_zenith[::50] = np.nan
+        sat_zenith = rng.uniform(0, 90, 500).astype(dtype)
+        azidiff = rng.uniform(0, 180, 500).astype(dtype)
+        expected = _legacy_reflectance(lut_path, sun_zenith, sat_zenith, azidiff, 1, dtype)
+
+        args = [sun_zenith, sat_zenith, azidiff]
+        if use_dask:
+            args = [da.from_array(arr, chunks=200) for arr in args]
+        with _rayleigh_with_lut_dir(tmp_path) as rayl:
+            res = rayl.get_reflectance(*args, 0.5)
+
+        assert isinstance(res, da.Array if use_dask else np.ndarray)
+        res = np.asarray(res)
+        assert res.dtype == dtype
+        np.testing.assert_array_equal(res, expected)
