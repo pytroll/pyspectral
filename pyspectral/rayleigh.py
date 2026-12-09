@@ -25,6 +25,7 @@ from pyspectral.utils import (
     BANDNAMES,
     INSTRUMENTS,
     download_luts,
+    get_atm_correction_lut_version,
     get_central_wave,
     get_rayleigh_lut_dir,
 )
@@ -122,7 +123,7 @@ class RayleighConfigBaseClass(object):
         LOG.info("Atmosphere chosen: %s", atm_type)
 
         if (self._aerosol_type in ATM_CORRECTION_LUT_VERSION and
-                self._get_lutfiles_version() == ATM_CORRECTION_LUT_VERSION[self._aerosol_type]['version']):
+                self._get_lutfiles_version() == get_atm_correction_lut_version(self._aerosol_type)['version']):
             self.lutfiles_version_uptodate = True
 
     def _get_lutfiles_version(self):
@@ -134,7 +135,7 @@ class RayleighConfigBaseClass(object):
         """
         basedir = get_rayleigh_lut_dir(self._aerosol_type)
         lutfiles_version_path = os.path.join(basedir,
-                                             ATM_CORRECTION_LUT_VERSION[self._aerosol_type]['filename'])
+                                             get_atm_correction_lut_version(self._aerosol_type)['filename'])
 
         if not os.path.exists(lutfiles_version_path):
             return "v0.0.0"
