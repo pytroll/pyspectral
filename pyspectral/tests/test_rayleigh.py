@@ -474,13 +474,13 @@ def _write_secant_lut(path, sun_secants, sat_secants, reflectance, dtype=np.floa
 
 
 @contextlib.contextmanager
-def _rayleigh_with_lut_dir(rayleigh_dir):
+def _rayleigh_with_lut_dir(rayleigh_dir, **kwargs):
     """Get a Rayleigh object reading ``<rayleigh_dir>/rayleigh_only/rayleigh_lut_us-standard.h5``."""
     from pyspectral.testing import override_config
 
     config = {"rsr_dir": str(rayleigh_dir), "rayleigh_dir": str(rayleigh_dir), "download_from_internet": False}
     with override_config(config):
-        yield rayleigh.Rayleigh("UFO", "ufo", atmosphere="us-standard", aerosol_type="rayleigh_only")
+        yield rayleigh.Rayleigh("UFO", "ufo", atmosphere="us-standard", aerosol_type="rayleigh_only", **kwargs)
 
 
 def _lut_path(rayleigh_dir):
@@ -929,3 +929,92 @@ class TestPathReflectanceFromSecantLUT:
             np.array([88., 90., 95., np.nan]), np.array([75., 89., 89., 89.]), np.array([90., 90., 90., 90.]), 0.5)
         np.testing.assert_allclose(res[:3], np.repeat(at_the_edge, 3), rtol=1e-12)
         assert np.isfinite(res).all()
+
+
+class TestReflectanceFromAngleLUT:
+    """Test that get_reflectance keeps returning a 1 / cos(sun zenith angle) normalised path with an angle-axis LUT."""
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("use_dask", [False, True])
+    def test_is_path_reflectance_over_cosine(self, angle_lut_rayleigh, dtype, use_dask):
+        """Test the plane-parallel normalisation below the maximum sun zenith angle."""
+        sun_zenith = np.array([0., 30., 60., 86., 87.9], dtype=dtype)
+        sat_zenith = np.array([0., 20., 70., 85., 89.], dtype=dtype)
+        azidiff = np.array([0., 45., 90., 135., 180.], dtype=dtype)
+        path = angle_lut_rayleigh.get_path_reflectance(sun_zenith, sat_zenith, azidiff, 0.5)
+        args = [sun_zenith, sat_zenith, azidiff]
+        if use_dask:
+            args = [da.from_array(arr, chunks=2) for arr in args]
+
+        res = angle_lut_rayleigh.get_reflectance(*args, 0.5)
+
+        if use_dask:
+            assert isinstance(res, da.Array)
+            assert res.chunks == ((2, 2, 1),)
+            res = res.compute()
+        assert res.dtype == dtype
+        np.testing.assert_allclose(res, path / np.cos(np.deg2rad(sun_zenith)), rtol=1e-5)
+        assert res[4] > 100 * 0.05 * (95. - 87.9) / 95. / np.cos(np.deg2rad(87.9))  # the view angle of 89 is used
+
+    def test_frozen_above_88_degrees_by_default(self, angle_lut_rayleigh):
+        """Test that the normalised path stays at its value at 88 degrees, where 1 / cos stops making sense."""
+        at_88 = angle_lut_rayleigh.get_reflectance(np.array([88.]), np.array([30.]), np.array([90.]), 0.5)
+        res = angle_lut_rayleigh.get_reflectance(
+            np.array([87., 88.5, 90., 91., 99.]), np.full(5, 30.), np.full(5, 90.), 0.5)
+        assert res[0] < at_88[0]
+        np.testing.assert_allclose(res[1:], np.repeat(at_88, 4), rtol=1e-12)
+
+    def test_maximum_sun_zenith_angle_is_configurable(self, angle_lut_dir):
+        """Test choosing where the normalised path is frozen."""
+        with _rayleigh_with_lut_dir(angle_lut_dir, max_sun_zenith=80.) as rayl:
+            assert rayl.max_sun_zenith == 80.
+            res = rayl.get_reflectance(np.array([70., 80., 85., 91.]), np.full(4, 30.), np.full(4, 90.), 0.5)
+            path = rayl.get_path_reflectance(np.array([70., 80.]), np.full(2, 30.), np.full(2, 90.), 0.5)
+        np.testing.assert_allclose(res, path[[0, 1, 1, 1]] / np.cos(np.deg2rad([70., 80., 80., 80.])), rtol=1e-12)
+
+    @pytest.mark.parametrize("max_sun_zenith", [90., 95., 0., -1.])
+    def test_maximum_sun_zenith_angle_must_be_below_90(self, angle_lut_dir, max_sun_zenith):
+        """Test that a maximum where 1 / cos is singular or negative is refused."""
+        with pytest.raises(ValueError, match="max_sun_zenith"):
+            with _rayleigh_with_lut_dir(angle_lut_dir, max_sun_zenith=max_sun_zenith):
+                pass
+
+    def test_default_maximum_sun_zenith_angle(self, angle_lut_rayleigh):
+        """Test the default sun zenith angle above which the normalised path is frozen."""
+        assert angle_lut_rayleigh.max_sun_zenith == 88.
+
+    def test_nan_angles_are_handled_like_zero(self, angle_lut_rayleigh):
+        """Test that invalid angles are treated like with a LUT in the original format."""
+        res = angle_lut_rayleigh.get_reflectance(np.array([np.nan]), np.array([np.nan]), np.array([180.]), 0.5)
+        np.testing.assert_allclose(res, [_expected_path_percent(0., 0., 0.)], rtol=1e-12)
+
+
+class TestRoundTrip:
+    """Test that converting a LUT to the angle format does not change what it gives."""
+
+    @pytest.mark.parametrize("use_dask", [False, True])
+    def test_converted_lut_gives_the_same_reflectance_at_the_nodes(self, tmp_path, use_dask):
+        """Test get_reflectance on the nodes of the original LUT, edges included."""
+        sun_secants = np.linspace(1., 24.75, 20)
+        sat_secants = np.linspace(1., 3., 5)
+        old_dir, new_dir = tmp_path / "old", tmp_path / "new"
+        _write_secant_lut(_lut_path(old_dir), sun_secants, sat_secants,
+                          _synthetic_normalised_reflectance(sun_secants, sat_secants))
+        rayleigh.convert_lut_to_angle_format(_lut_path(old_dir), _lut_path(new_dir))
+        sun_zenith, sat_zenith, azidiff = np.meshgrid(np.rad2deg(np.arccos(1 / sun_secants)),
+                                                      np.rad2deg(np.arccos(1 / sat_secants)),
+                                                      np.array([0., 17., 60., 111., 180.]), indexing="ij")
+        args = [sun_zenith, sat_zenith, azidiff]
+        if use_dask:
+            args = [da.from_array(arr, chunks=(7, 5, 5)) for arr in args]
+
+        with _rayleigh_with_lut_dir(old_dir) as rayl:
+            expected = np.asarray(rayl.get_reflectance(*args, 0.45))
+            expected_path = np.asarray(rayl.get_path_reflectance(*args, 0.45))
+        with _rayleigh_with_lut_dir(new_dir) as rayl:
+            res = np.asarray(rayl.get_reflectance(*args, 0.45))
+            res_path = np.asarray(rayl.get_path_reflectance(*args, 0.45))
+
+        assert expected.min() > 1.
+        np.testing.assert_allclose(res, expected, rtol=1e-9)
+        np.testing.assert_allclose(res_path, expected_path, rtol=1e-9)
