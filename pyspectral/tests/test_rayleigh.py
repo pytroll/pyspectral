@@ -1018,3 +1018,65 @@ class TestRoundTrip:
         assert expected.min() > 1.
         np.testing.assert_allclose(res, expected, rtol=1e-9)
         np.testing.assert_allclose(res_path, expected_path, rtol=1e-9)
+
+
+class TestLocalLUTFile:
+    """Test pointing the Rayleigh class at a LUT file instead of the downloaded ones."""
+
+    @staticmethod
+    def _write_lut(path):
+        _write_angle_lut(path, SYNTH_SUN_ANGLES, SYNTH_WIDE_SAT_ANGLES,
+                         _synthetic_path_reflectance(SYNTH_SUN_ANGLES, SYNTH_WIDE_SAT_ANGLES))
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _config(tmp_path, **options):
+        from pyspectral.testing import override_config
+
+        config = {"rsr_dir": str(tmp_path), "rayleigh_dir": str(tmp_path), "download_from_internet": True}
+        with override_config({**config, **options}), \
+                unittest.mock.patch("pyspectral.rayleigh.download_luts") as download:
+            yield download
+
+    @pytest.mark.parametrize("as_type", [str, Path])
+    def test_lut_filename_argument(self, tmp_path, as_type):
+        """Test giving the LUT file to the constructor: it is used, and nothing is downloaded."""
+        lut_path = tmp_path / "somewhere" / "my_lut.h5"
+        lut_path.parent.mkdir()
+        self._write_lut(lut_path)
+        with self._config(tmp_path) as download:
+            rayl = rayleigh.Rayleigh("UFO", "ufo", lut_filename=as_type(lut_path))
+            res = rayl.get_path_reflectance(np.array([91.]), np.array([89.]), np.array([180.]), 0.5)
+        download.assert_not_called()
+        assert rayl.reflectance_lut_filename == lut_path
+        np.testing.assert_allclose(res, [_expected_path_percent(91., 0., 89.)], rtol=1e-12)
+
+    @pytest.mark.parametrize("atmosphere_key", ["midlatitude summer", "midlatitude_summer"])
+    def test_lut_file_from_config(self, tmp_path, atmosphere_key):
+        """Test configuring the LUT file of one aerosol type and atmosphere."""
+        lut_path = tmp_path / "my_lut.h5"
+        self._write_lut(lut_path)
+        lut_files = {"rayleigh_only": {atmosphere_key: str(lut_path)}}
+        with self._config(tmp_path, rayleigh_lut_files=lut_files) as download:
+            rayl = rayleigh.Rayleigh("UFO", "ufo", atmosphere="midlatitude summer", aerosol_type="rayleigh_only")
+        download.assert_not_called()
+        assert rayl.reflectance_lut_filename == lut_path
+
+    @pytest.mark.parametrize(("atmosphere", "aerosol_type"), [("us-standard", "rayleigh_only"),
+                                                             ("midlatitude summer", "desert_aerosol")])
+    def test_configured_lut_file_is_only_for_its_aerosol_type_and_atmosphere(self, tmp_path, atmosphere, aerosol_type):
+        """Test that the other LUTs are still the downloaded ones."""
+        lut_files = {"rayleigh_only": {"midlatitude summer": str(tmp_path / "my_lut.h5")}}
+        with self._config(tmp_path, rayleigh_lut_files=lut_files) as download:
+            rayl = rayleigh.Rayleigh("UFO", "ufo", atmosphere=atmosphere, aerosol_type=aerosol_type)
+        download.assert_called_once_with(aerosol_types=[aerosol_type])
+        expected = tmp_path / aerosol_type / f"rayleigh_lut_{atmosphere.replace(' ', '_')}.h5"
+        assert rayl.reflectance_lut_filename == expected
+
+    def test_lut_filename_argument_wins_over_config(self, tmp_path):
+        """Test that the constructor argument has priority."""
+        lut_files = {"rayleigh_only": {"us-standard": str(tmp_path / "configured.h5")}}
+        with self._config(tmp_path, rayleigh_lut_files=lut_files):
+            rayl = rayleigh.Rayleigh("UFO", "ufo", atmosphere="us-standard", aerosol_type="rayleigh_only",
+                                     lut_filename=tmp_path / "argument.h5")
+        assert rayl.reflectance_lut_filename == tmp_path / "argument.h5"
