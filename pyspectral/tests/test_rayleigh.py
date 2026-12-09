@@ -726,3 +726,158 @@ class TestMultilinearInterpolation:
         assert res.dtype == dtype
         assert res.shape == (2, 2)
         np.testing.assert_allclose(res, [[72., 90.], [49. + 32. / 3., 0.]], rtol=1e-6)
+
+
+SYNTH_WIDE_SAT_ANGLES = np.array([0., 60., 80., 89.])
+#: Index of the 500 nm wavelength in the synthetic LUTs, 0.5 in the micrometers that the Rayleigh class takes
+WVL_500 = 1
+
+
+def _write_angle_lut(path, sun_angles, sat_angles, path_reflectance, dtype=np.float64):
+    """Write a LUT in the angle format: zenith angle axes and an un-normalised path reflectance."""
+    import h5py
+
+    with h5py.File(path, "w") as h5f:
+        h5f.attrs["format_version"] = "2.0"
+        h5f.attrs["path_normalization"] = "none"
+        h5f["wavelengths"] = SYNTH_WAVELENGTHS.astype(dtype)
+        h5f["sun_zenith_angle"] = np.asarray(sun_angles, dtype=dtype)
+        h5f["azimuth_difference"] = SYNTH_AZIMUTHS.astype(dtype)
+        h5f["satellite_zenith_angle"] = np.asarray(sat_angles, dtype=dtype)
+        h5f["reflectance"] = np.asarray(path_reflectance, dtype=dtype)
+
+
+@pytest.fixture
+def angle_lut_dir(tmp_path):
+    """Create a synthetic angle-axis LUT reaching to 95 degrees sun zenith angle and 89 degrees view angle."""
+    _write_angle_lut(_lut_path(tmp_path), SYNTH_SUN_ANGLES, SYNTH_WIDE_SAT_ANGLES,
+                     _synthetic_path_reflectance(SYNTH_SUN_ANGLES, SYNTH_WIDE_SAT_ANGLES))
+    return tmp_path
+
+
+@pytest.fixture
+def angle_lut_rayleigh(angle_lut_dir):
+    """Get a Rayleigh object using the synthetic angle-axis LUT."""
+    with _rayleigh_with_lut_dir(angle_lut_dir) as rayl:
+        yield rayl
+
+
+def _expected_path_percent(sun_angle, azimuth, sat_angle):
+    """Get the path reflectance in percent that the synthetic LUT was made from, for 500 nm."""
+    return 100 * _synthetic_path_reflectance([sun_angle], [sat_angle])[WVL_500, 0, list(SYNTH_AZIMUTHS).index(azimuth), 0]
+
+
+class TestPathReflectanceFromAngleLUT:
+    """Test getting the un-normalised path reflectance from an angle-axis LUT."""
+
+    def test_exact_at_nodes(self, angle_lut_rayleigh):
+        """Test that the LUT values are returned in percent at the grid nodes."""
+        res = angle_lut_rayleigh.get_path_reflectance(
+            np.array([0., 60., 89., 91.]), np.array([0., 60., 80., 89.]), np.array([180., 180., 180., 180.]), 0.5)
+        expected = [_expected_path_percent(0., 0., 0.), _expected_path_percent(60., 0., 60.),
+                    _expected_path_percent(89., 0., 80.), _expected_path_percent(91., 0., 89.)]
+        np.testing.assert_allclose(res, expected, rtol=1e-12)
+
+    def test_azimuth_convention(self, angle_lut_rayleigh):
+        """Test that the LUT's azimuth coordinate is 180 degrees minus the azimuth difference, as in get_reflectance."""
+        res = angle_lut_rayleigh.get_path_reflectance(
+            np.array([60., 60., 60.]), np.array([60., 60., 60.]), np.array([0., 60., 120.]), 0.5)
+        expected = [_expected_path_percent(60., 180., 60.), _expected_path_percent(60., 120., 60.),
+                    _expected_path_percent(60., 60., 60.)]
+        np.testing.assert_allclose(res, expected, rtol=1e-12)
+        assert res[0] > res[1] > res[2]
+
+    def test_linear_in_angle_between_nodes(self, angle_lut_rayleigh):
+        """Test the interpolation between nodes that are not evenly spaced."""
+        res = angle_lut_rayleigh.get_path_reflectance(
+            np.array([86., 30.]), np.array([0., 65.]), np.array([180., 180.]), 0.5)
+        expected = [0.75 * _expected_path_percent(85., 0., 0.) + 0.25 * _expected_path_percent(89., 0., 0.),
+                    0.25 * (_expected_path_percent(0., 0., 60.) + _expected_path_percent(60., 0., 60.) +
+                            _expected_path_percent(0., 0., 80.) + _expected_path_percent(60., 0., 80.))]
+        np.testing.assert_allclose(res, expected, rtol=1e-12)
+
+    def test_continuous_through_the_terminator(self, angle_lut_rayleigh):
+        """Test that the path is finite, positive and continuous through 90 degrees, and zero past the LUT's end."""
+        sun_zenith = np.linspace(85., 100., 301)
+        res = angle_lut_rayleigh.get_path_reflectance(sun_zenith, np.full(301, 30.), np.full(301, 90.), 0.5)
+        assert np.isfinite(res).all()
+        assert (res >= 0).all()
+        assert (res[sun_zenith < 95.] > 0).all()
+        steps = np.diff(res)
+        assert (steps <= 0).all()
+        assert np.abs(steps).max() < 0.02 * res[0]
+        np.testing.assert_array_equal(res[sun_zenith >= 95.], 0)
+
+    def test_large_view_angles_are_used(self, angle_lut_rayleigh):
+        """Test that the view angle is used up to the end of the LUT's axis and clipped there."""
+        res = angle_lut_rayleigh.get_path_reflectance(
+            np.array([60., 60., 60., 60.]), np.array([70.5, 80., 89., 89.9]), np.array([180., 180., 180., 180.]), 0.5)
+        assert res[0] < res[1] < res[2]
+        np.testing.assert_allclose(res[1:], [_expected_path_percent(60., 0., 80.), _expected_path_percent(60., 0., 89.),
+                                             _expected_path_percent(60., 0., 89.)], rtol=1e-12)
+
+    def test_nan_angles_are_handled_like_zero(self, angle_lut_rayleigh):
+        """Test that invalid angles are treated like get_reflectance treats them."""
+        res = angle_lut_rayleigh.get_path_reflectance(
+            np.array([np.nan, 60.]), np.array([60., np.nan]), np.array([180., 180.]), 0.5)
+        np.testing.assert_allclose(res, [_expected_path_percent(0., 0., 60.), _expected_path_percent(60., 0., 0.)],
+                                   rtol=1e-12)
+
+    @pytest.mark.parametrize("lut_dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("use_dask", [False, True])
+    def test_dtype_and_laziness_are_preserved(self, tmp_path, lut_dtype, dtype, use_dask):
+        """Test that the result has the dtype of the angles and that dask arrays stay lazy with their chunks."""
+        _write_angle_lut(_lut_path(tmp_path), SYNTH_SUN_ANGLES, SYNTH_WIDE_SAT_ANGLES,
+                         _synthetic_path_reflectance(SYNTH_SUN_ANGLES, SYNTH_WIDE_SAT_ANGLES), dtype=lut_dtype)
+        angles = [np.array([[86., 91., 30.], [60., 97., 0.]], dtype=dtype),
+                  np.array([[0., 89., 65.], [85., 10., 0.]], dtype=dtype),
+                  np.array([[180., 180., 30.], [70., 0., 180.]], dtype=dtype)]
+        with _rayleigh_with_lut_dir(tmp_path) as rayl:
+            expected = rayl.get_path_reflectance(*[arr.astype(np.float64) for arr in angles], 0.5)
+            if use_dask:
+                angles = [da.from_array(arr, chunks=(1, 2)) for arr in angles]
+            with unittest.mock.patch.object(rayl, "_interp_path_reflectance_by_angles",
+                                            wraps=rayl._interp_path_reflectance_by_angles) as interp:
+                res = rayl.get_path_reflectance(*angles, 0.5)
+                assert interp.called is not use_dask
+
+        if use_dask:
+            assert isinstance(res, da.Array)
+            assert res.chunks == ((1, 1), (2, 1))
+            assert res.dtype == dtype
+            res = res.compute()
+        assert isinstance(res, np.ndarray)
+        assert res.dtype == dtype
+        np.testing.assert_allclose(res, expected, rtol=2e-6, atol=1e-6)
+
+    def test_wavelength_outside_range_gives_zero(self, angle_lut_rayleigh):
+        """Test that there is no path reflectance for wavelengths that the LUT does not cover."""
+        res = angle_lut_rayleigh.get_path_reflectance(np.array([60.]), np.array([60.]), np.array([180.]), 1.2)
+        np.testing.assert_array_equal(res, [0.])
+
+    @pytest.mark.parametrize("use_dask", [False, True])
+    def test_airmass_normalises_the_path(self, angle_lut_rayleigh, use_dask):
+        """Test that the path is multiplied by the air mass that the caller supplies."""
+        angles = [np.array([60., 89., 91.]), np.array([0., 60., 80.]), np.array([180., 180., 180.])]
+        airmass = np.array([2., 26.96, 37.92])
+        plain = angle_lut_rayleigh.get_path_reflectance(*angles, 0.5)
+        if use_dask:
+            angles = [da.from_array(arr, chunks=2) for arr in angles]
+            airmass = da.from_array(airmass, chunks=2)
+        res = angle_lut_rayleigh.get_path_reflectance(*angles, 0.5, airmass=airmass)
+        assert isinstance(res, da.Array if use_dask else np.ndarray)
+        np.testing.assert_allclose(res, plain * np.array([2., 26.96, 37.92]), rtol=1e-12)
+
+    def test_result_is_clipped_to_valid_reflectances(self, angle_lut_rayleigh):
+        """Test that a large air mass can't make the reflectance exceed 100 percent."""
+        res = angle_lut_rayleigh.get_path_reflectance(np.array([60.]), np.array([0.]), np.array([180.]), 0.5,
+                                                      airmass=np.array([1000.]))
+        np.testing.assert_array_equal(res, [100.])
+
+    def test_redband_relaxes_the_path(self, angle_lut_rayleigh):
+        """Test that the path is reduced over bright scenes like in get_reflectance."""
+        angles = [np.array([60., 60., 60.]), np.array([0., 0., 0.]), np.array([180., 180., 180.])]
+        plain = angle_lut_rayleigh.get_path_reflectance(*angles, 0.5)
+        res = angle_lut_rayleigh.get_path_reflectance(*angles, 0.5, redband=np.array([10., 60., 100.]))
+        np.testing.assert_allclose(res, plain * [1., 0.5, 0.], rtol=1e-12)
