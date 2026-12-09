@@ -1,5 +1,6 @@
 """Atmospheric correction of shortwave imager bands in the wavelength range 400 to 800 nm."""
 
+import itertools
 import logging
 import numbers
 import os
@@ -54,6 +55,40 @@ def _clip_angles_inside_coordinate_range(zenith_angle, zenith_secant_max):
     clip_angle = np.nan_to_num(np.rad2deg(np.arccos(1. / zenith_secant_max)))
     zang = np.nan_to_num(zenith_angle)
     return np.clip(zang, 0, clip_angle)
+
+
+def _multilinear_interpolation(axes, values, points):
+    """Interpolate linearly in each dimension of a grid whose axes can have uneven steps.
+
+    Args:
+        axes: One strictly increasing 1D coordinate array (at least two nodes)
+            for each dimension of ``values``.
+        values: The values at the grid nodes.
+        points: One array for each dimension, with the coordinates of the
+            points to interpolate to. All of the same shape. Coordinates
+            outside of an axis are clipped to the range of that axis.
+
+    Returns:
+        The interpolated values, with the shape of the points and the dtype of ``values``.
+
+    """
+    shape = points[0].shape
+    lower_indices = []
+    upper_weights = []
+    for axis, point in zip(axes, points):
+        point = np.clip(point.ravel(), axis[0], axis[-1])
+        lower_index = np.clip(np.searchsorted(axis, point, side="right") - 1, 0, len(axis) - 2)
+        lower = axis[lower_index]
+        lower_indices.append(lower_index)
+        upper_weights.append(((point - lower) / (axis[lower_index + 1] - lower)).astype(values.dtype, copy=False))
+
+    res = np.zeros(lower_indices[0].shape, dtype=values.dtype)
+    for corner in itertools.product((0, 1), repeat=len(axes)):
+        weight = 1
+        for is_upper, upper_weight in zip(corner, upper_weights):
+            weight = weight * (upper_weight if is_upper else 1 - upper_weight)
+        res += weight * values[tuple(index + is_upper for index, is_upper in zip(lower_indices, corner))]
+    return res.reshape(shape)
 
 
 class RayleighConfigBaseClass(object):
