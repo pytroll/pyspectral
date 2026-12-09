@@ -538,3 +538,149 @@ class TestSecantLUT:
         res = np.asarray(res)
         assert res.dtype == dtype
         np.testing.assert_array_equal(res, expected)
+
+
+SYNTH_SUN_ANGLES = np.array([0., 60., 85., 89., 90., 91., 95.])
+SYNTH_SAT_ANGLES = np.array([0., 60., 80.])
+#: The secant of 90 degrees as a float32 LUT from libRadtran stores it
+SECANT_AT_90 = 1.63312395e16
+
+
+def _secants(angles):
+    secants = 1. / np.cos(np.deg2rad(angles))
+    secants[angles == 90.] = SECANT_AT_90
+    return secants
+
+
+def _synthetic_path_reflectance(sun_angles, sat_angles):
+    """Make a smooth un-normalised path reflectance (fraction) reaching zero at a sun zenith angle of 95 degrees."""
+    wvl = SYNTH_WAVELENGTHS[:, None, None, None]
+    sun = np.asarray(sun_angles)[None, :, None, None]
+    azi = SYNTH_AZIMUTHS[None, None, :, None]
+    sat = np.asarray(sat_angles)[None, None, None, :]
+    return (400. / wvl) ** 4 * (95. - sun) / 95. * (0.05 + 0.0001 * azi + 0.001 * sat)
+
+
+def _write_synthetic_twilight_secant_lut(path, dtype=np.float64):
+    """Write a secant LUT going beyond the terminator, with an unusable row at 90 degrees.
+
+    Returns the un-normalised path reflectance that the LUT was made from.
+
+    """
+    path_refl = _synthetic_path_reflectance(SYNTH_SUN_ANGLES, SYNTH_SAT_ANGLES)
+    sun_secants = _secants(SYNTH_SUN_ANGLES)
+    reflectance = path_refl * sun_secants[None, :, None, None]
+    reflectance[:, 4] = 1.e13
+    reflectance[1, 4] = 0.
+    _write_secant_lut(path, sun_secants, _secants(SYNTH_SAT_ANGLES), reflectance, dtype=dtype)
+    return path_refl
+
+
+def _read_lut(path):
+    import h5py
+
+    with h5py.File(path, "r") as h5f:
+        content = {name: dset[:] for name, dset in h5f.items()}
+        content["attrs"] = dict(h5f.attrs)
+        content["reflectance_attrs"] = dict(h5f["reflectance"].attrs)
+    return content
+
+
+class TestConvertLUTToAngleFormat:
+    """Test converting a secant-axis LUT to the angle-axis format."""
+
+    def test_axes_are_angles(self, tmp_path):
+        """Test that the secants are converted to angles, also beyond 90 degrees."""
+        _write_synthetic_twilight_secant_lut(tmp_path / "secant.h5")
+        rayleigh.convert_lut_to_angle_format(tmp_path / "secant.h5", tmp_path / "angle.h5")
+        lut = _read_lut(tmp_path / "angle.h5")
+        np.testing.assert_allclose(lut["sun_zenith_angle"], SYNTH_SUN_ANGLES, rtol=0, atol=1e-10)
+        np.testing.assert_allclose(lut["satellite_zenith_angle"], SYNTH_SAT_ANGLES, rtol=0, atol=1e-10)
+        np.testing.assert_array_equal(lut["azimuth_difference"], SYNTH_AZIMUTHS)
+        np.testing.assert_array_equal(lut["wavelengths"], SYNTH_WAVELENGTHS)
+        assert "sun_zenith_secant" not in lut
+        assert "satellite_zenith_secant" not in lut
+
+    def test_path_is_not_normalised(self, tmp_path):
+        """Test that the stored path reflectance is the reflectance divided by the secant."""
+        path_refl = _write_synthetic_twilight_secant_lut(tmp_path / "secant.h5")
+        rayleigh.convert_lut_to_angle_format(tmp_path / "secant.h5", tmp_path / "angle.h5")
+        lut = _read_lut(tmp_path / "angle.h5")
+        good_rows = [0, 1, 2, 3, 5, 6]
+        np.testing.assert_allclose(lut["reflectance"][:, good_rows], path_refl[:, good_rows], rtol=1e-12, atol=1e-15)
+        assert lut["attrs"]["format_version"] == "2.0"
+        assert lut["attrs"]["path_normalization"] == "none"
+        assert "secant.h5" in lut["attrs"]["source"]
+        assert lut["reflectance_attrs"]["atmosphere"] == "us-standard"
+        assert lut["reflectance_attrs"]["2-axis"] == "sun zenith angle"
+        assert lut["reflectance_attrs"]["4-axis"] == "satellite zenith angle"
+
+    def test_unusable_row_is_rebuilt(self, tmp_path, caplog):
+        """Test that the row with a huge secant is interpolated from its neighbours in angle."""
+        path_refl = _write_synthetic_twilight_secant_lut(tmp_path / "secant.h5")
+        with caplog.at_level("INFO"):
+            rayleigh.convert_lut_to_angle_format(tmp_path / "secant.h5", tmp_path / "angle.h5")
+        lut = _read_lut(tmp_path / "angle.h5")
+        refl = lut["reflectance"]
+        np.testing.assert_allclose(refl[:, 4], (path_refl[:, 3] + path_refl[:, 5]) / 2, rtol=1e-12)
+        assert np.isfinite(refl).all()
+        assert (refl >= 0).all()
+        np.testing.assert_array_equal(lut["attrs"]["rebuilt_sun_zenith_angles"], [90.])
+        assert "90" in caplog.text
+        assert "rebuilt" in caplog.text
+
+    def test_unusable_rows_are_rebuilt_with_uneven_neighbours(self, tmp_path):
+        """Test the interpolation weights of a rebuilt row and that infinite secants are handled."""
+        sun_angles = np.array([0., 80., 90., 92.])
+        path_refl = _synthetic_path_reflectance(sun_angles, SYNTH_SAT_ANGLES)
+        sun_secants = _secants(sun_angles)
+        sun_secants[2] = np.inf
+        reflectance = path_refl * sun_secants[None, :, None, None]
+        reflectance[:, 2] = np.nan
+        _write_secant_lut(tmp_path / "secant.h5", sun_secants, _secants(SYNTH_SAT_ANGLES), reflectance)
+        rayleigh.convert_lut_to_angle_format(tmp_path / "secant.h5", tmp_path / "angle.h5")
+        lut = _read_lut(tmp_path / "angle.h5")
+        np.testing.assert_allclose(lut["sun_zenith_angle"], sun_angles, rtol=0, atol=1e-10)
+        expected = path_refl[:, 1] + (path_refl[:, 3] - path_refl[:, 1]) * 10. / 12.
+        np.testing.assert_allclose(lut["reflectance"][:, 2], expected, rtol=1e-12)
+
+    def test_negative_values_are_set_to_zero(self, tmp_path):
+        """Test that the path reflectance is never negative."""
+        sun_secants = _secants(SYNTH_SUN_ANGLES)
+        reflectance = _synthetic_path_reflectance(SYNTH_SUN_ANGLES, SYNTH_SAT_ANGLES) * sun_secants[None, :, None, None]
+        reflectance[0, 5, 0, 0] = 1.e-3  # a negative secant makes this a negative path reflectance
+        _write_secant_lut(tmp_path / "secant.h5", sun_secants, _secants(SYNTH_SAT_ANGLES), reflectance)
+        rayleigh.convert_lut_to_angle_format(tmp_path / "secant.h5", tmp_path / "angle.h5")
+        refl = _read_lut(tmp_path / "angle.h5")["reflectance"]
+        assert refl[0, 5, 0, 0] == 0
+        assert (refl >= 0).all()
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_dtype_is_preserved(self, tmp_path, dtype):
+        """Test that the converted LUT has the dtype of the original."""
+        _write_synthetic_twilight_secant_lut(tmp_path / "secant.h5", dtype=dtype)
+        rayleigh.convert_lut_to_angle_format(tmp_path / "secant.h5", tmp_path / "angle.h5")
+        lut = _read_lut(tmp_path / "angle.h5")
+        for name in ("reflectance", "sun_zenith_angle", "satellite_zenith_angle", "azimuth_difference", "wavelengths"):
+            assert lut[name].dtype == dtype
+
+    def test_angles_can_be_rounded(self, tmp_path):
+        """Test rounding away the noise of angles computed from single precision secants."""
+        _write_synthetic_twilight_secant_lut(tmp_path / "secant.h5", dtype=np.float32)
+        rayleigh.convert_lut_to_angle_format(tmp_path / "secant.h5", tmp_path / "angle.h5", angle_decimals=3)
+        lut = _read_lut(tmp_path / "angle.h5")
+        np.testing.assert_array_equal(lut["sun_zenith_angle"], SYNTH_SUN_ANGLES.astype(np.float32))
+        np.testing.assert_array_equal(lut["satellite_zenith_angle"], SYNTH_SAT_ANGLES.astype(np.float32))
+
+    def test_angles_are_sorted(self, tmp_path):
+        """Test that the sun zenith angles are stored in increasing order together with their rows."""
+        order = [6, 0, 1, 2, 3, 4, 5]
+        path_refl = _synthetic_path_reflectance(SYNTH_SUN_ANGLES, SYNTH_SAT_ANGLES)
+        sun_secants = _secants(SYNTH_SUN_ANGLES)
+        reflectance = path_refl * sun_secants[None, :, None, None]
+        _write_secant_lut(tmp_path / "secant.h5", sun_secants[order], _secants(SYNTH_SAT_ANGLES),
+                          reflectance[:, order])
+        rayleigh.convert_lut_to_angle_format(tmp_path / "secant.h5", tmp_path / "angle.h5")
+        lut = _read_lut(tmp_path / "angle.h5")
+        np.testing.assert_allclose(lut["sun_zenith_angle"], SYNTH_SUN_ANGLES, rtol=0, atol=1e-10)
+        np.testing.assert_allclose(lut["reflectance"][:, [0, 3, 6]], path_refl[:, [0, 3, 6]], rtol=1e-12, atol=1e-15)
