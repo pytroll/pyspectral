@@ -91,6 +91,9 @@ def _multilinear_interpolation(axes, values, points):
     return res.reshape(shape)
 
 
+#: Configuration option giving local LUT files to use instead of the downloaded ones: ``{aerosol type: {atmosphere: path}}``
+LUT_FILES_CONFIG_OPTION = "rayleigh_lut_files"
+
 #: Sun zenith angle in degrees above which :meth:`Rayleigh.get_reflectance` freezes the path of an angle-axis LUT
 DEFAULT_MAX_SUN_ZENITH = 88.0
 
@@ -176,10 +179,11 @@ class Rayleigh(RayleighConfigBaseClass):
         rayleigh_path = get_rayleigh_lut_dir(aerosol_type)
         ext = atm_type.replace(' ', '_')
         lutname = "rayleigh_lut_{0}.h5".format(ext)
-        self.reflectance_lut_filename = rayleigh_path / lutname
+        local_lut_filename = kwargs.get('lut_filename') or _get_configured_lut_filename(aerosol_type, atm_type)
+        self.reflectance_lut_filename = Path(local_lut_filename or rayleigh_path / lutname)
         LOG.debug(f"LUT filename: {self.reflectance_lut_filename}")
 
-        if not self.lutfiles_version_uptodate and self.do_download:
+        if local_lut_filename is None and not self.lutfiles_version_uptodate and self.do_download:
             LOG.info("Rayleigh LUT files not up to date, will download from internet...")
             download_luts(aerosol_types=[aerosol_type])
 
@@ -400,6 +404,15 @@ class Rayleigh(RayleighConfigBaseClass):
         # For low zenith factor can be greater than one, so we need to clip it into a sensible range.
         factor = np.clip(factor, 0, 1)
         return rayref * factor
+
+
+def _get_configured_lut_filename(aerosol_type, atm_type):
+    """Get the LUT file that the ``rayleigh_lut_files`` configuration option gives for an aerosol type and atmosphere."""
+    atmosphere_files = (get_config().get(LUT_FILES_CONFIG_OPTION) or {}).get(aerosol_type) or {}
+    for atmosphere, lut_filename in atmosphere_files.items():
+        if atmosphere.replace(' ', '_') == atm_type.replace(' ', '_'):
+            return lut_filename
+    return None
 
 
 def normalize_sensor(platform_name: str, sensor: str) -> str:
