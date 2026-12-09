@@ -1080,3 +1080,49 @@ class TestLocalLUTFile:
             rayl = rayleigh.Rayleigh("UFO", "ufo", atmosphere="us-standard", aerosol_type="rayleigh_only",
                                      lut_filename=tmp_path / "argument.h5")
         assert rayl.reflectance_lut_filename == tmp_path / "argument.h5"
+
+
+class TestSelectedLUTVersion:
+    """Test the version check of the LUTs when the angle-axis LUT is selected for the rayleigh_only aerosol type."""
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _luts_on_disk(tmp_path, rayleigh_only_version, **config_options):
+        """Fake up-to-date default LUTs on disk, with the given version of the rayleigh_only LUT."""
+        from pyspectral.testing import mock_rayleigh_luts, override_config
+        from pyspectral.utils import ATM_CORRECTION_LUT_VERSION
+
+        config = {"rsr_dir": str(tmp_path), "rayleigh_dir": str(tmp_path), "download_from_internet": True}
+        with override_config({**config, **config_options}), mock_rayleigh_luts(rayleigh_dir=tmp_path), \
+                unittest.mock.patch("pyspectral.rayleigh.download_luts") as download:
+            version_filename = ATM_CORRECTION_LUT_VERSION["rayleigh_only"]["filename"]
+            (tmp_path / "rayleigh_only" / version_filename).write_text(rayleigh_only_version)
+            yield download
+
+    def test_check_and_download_only_fetches_the_selected_version(self, tmp_path):
+        """Test that selecting v2.0.0 makes the v1.0.1 rayleigh_only LUT outdated, and no other."""
+        with self._luts_on_disk(tmp_path, "v1.0.1", rayleigh_lut_versions={"rayleigh_only": "v2.0.0"}) as download:
+            rayleigh.check_and_download()
+        download.assert_called_once_with(aerosol_types=["rayleigh_only"], dry_run=False)
+
+    def test_check_and_download_accepts_the_selected_version(self, tmp_path):
+        """Test that nothing is downloaded when the selected version is there."""
+        with self._luts_on_disk(tmp_path, "v2.0.0", rayleigh_lut_versions={"rayleigh_only": "v2.0.0"}) as download:
+            rayleigh.check_and_download()
+        download.assert_not_called()
+
+    def test_check_and_download_replaces_a_version_that_is_not_selected(self, tmp_path):
+        """Test that the default version is fetched again when the angle-axis LUT is there but not selected."""
+        with self._luts_on_disk(tmp_path, "v2.0.0") as download:
+            rayleigh.check_and_download()
+        download.assert_called_once_with(aerosol_types=["rayleigh_only"], dry_run=False)
+
+    @pytest.mark.parametrize(("aerosol_type", "exp_download"), [("rayleigh_only", True), ("desert_aerosol", False)])
+    def test_rayleigh_downloads_the_selected_version(self, tmp_path, aerosol_type, exp_download):
+        """Test that creating a Rayleigh object fetches the selected version, for its aerosol type only."""
+        with self._luts_on_disk(tmp_path, "v1.0.1", rayleigh_lut_versions={"rayleigh_only": "v2.0.0"}) as download:
+            rayleigh.Rayleigh("UFO", "ufo", aerosol_type=aerosol_type)
+        if exp_download:
+            download.assert_called_once_with(aerosol_types=[aerosol_type])
+        else:
+            download.assert_not_called()
