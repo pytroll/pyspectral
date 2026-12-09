@@ -356,3 +356,123 @@ def check_and_download(dry_run=False, aerosol_types=None):
     # Download
     if needed_aerosol_types:
         download_luts(aerosol_types=needed_aerosol_types, dry_run=dry_run)
+
+
+#: Version of the LUT file format with zenith angle axes and an un-normalised path reflectance
+ANGLE_LUT_FORMAT_VERSION = "2.0"
+
+
+def convert_lut_to_angle_format(secant_lut_filename, angle_lut_filename, max_abs_secant=1.e6, angle_decimals=None):
+    """Convert a LUT with zenith secant axes to the format with zenith angle axes.
+
+    The original LUT format stores the path reflectance divided by the cosine
+    of the sun zenith angle (the plane-parallel air mass normalisation) as a
+    function of the secants of the sun and the satellite zenith angles. That
+    can't describe the path reflectance around the terminator: the secant and
+    the normalised reflectance are singular at a sun zenith angle of 90
+    degrees and negative beyond it. The path reflectance itself is finite and
+    smooth there, so this stores it without normalisation, as a function of
+    the zenith angles:
+
+    * zenith angle = arccos(1 / secant), also for the negative secants of sun
+      zenith angles above 90 degrees,
+    * path reflectance = normalised reflectance / sun zenith secant.
+
+    Rows where the sun zenith secant is not finite or larger in magnitude than
+    ``max_abs_secant`` (the row at 90 degrees) can't be converted that way.
+    They are rebuilt by linear interpolation in sun zenith angle between the
+    neighbouring usable rows, and logged. Negative path reflectances are set
+    to zero. The axes are sorted to be increasing in angle.
+
+    Args:
+        secant_lut_filename: LUT file to convert.
+        angle_lut_filename: LUT file to create.
+        max_abs_secant: Largest magnitude of the sun zenith secant for which
+            a row is trusted.
+        angle_decimals: Number of decimals to round the zenith angles to.
+            Useful when the secants were stored in single precision, which
+            turns e.g. 5 degrees into 4.99999 degrees. Not rounded by default.
+
+    """
+    with h5py.File(secant_lut_filename, "r") as h5f:
+        dtype = h5f["reflectance"].dtype
+        refl_attrs = dict(h5f["reflectance"].attrs)
+        reflectance = h5f["reflectance"][:].astype(np.float64)
+        sun_secant = h5f["sun_zenith_secant"][:].astype(np.float64)
+        sat_secant = h5f["satellite_zenith_secant"][:].astype(np.float64)
+        azidiff = h5f["azimuth_difference"][:]
+        wavelengths = h5f["wavelengths"][:]
+
+    sun_zenith = _secant_to_angle(sun_secant, angle_decimals)
+    sat_zenith = _secant_to_angle(sat_secant, angle_decimals)
+    usable = np.isfinite(sun_secant) & (np.abs(sun_secant) <= max_abs_secant)
+    with np.errstate(invalid="ignore", over="ignore"):
+        path_refl = reflectance / sun_secant[np.newaxis, :, np.newaxis, np.newaxis]
+
+    sun_order = np.argsort(sun_zenith)
+    sun_zenith, usable, path_refl = sun_zenith[sun_order], usable[sun_order], path_refl[:, sun_order]
+    sat_order = np.argsort(sat_zenith)
+    sat_zenith, path_refl = sat_zenith[sat_order], path_refl[..., sat_order]
+    _check_strictly_increasing(sun_zenith, "sun zenith angles")
+    _check_strictly_increasing(sat_zenith, "satellite zenith angles")
+
+    path_refl = _rebuild_unusable_sun_zenith_rows(path_refl, sun_zenith, usable)
+    if not np.isfinite(path_refl).all():
+        raise ValueError(f"Can't convert {secant_lut_filename}: non-finite reflectances outside the rebuilt rows.")
+    path_refl = np.clip(path_refl, 0, None)
+
+    refl_attrs.update({
+        "1-axis": "wavelength",
+        "2-axis": "sun zenith angle",
+        "3-axis": "azimuth difference angle",
+        "4-axis": "satellite zenith angle",
+        "info": ("Un-normalised path reflectance (fraction) as a function of wavelength, sun zenith angle, "
+                 "azimuth difference angle and satellite zenith angle"),
+    })
+    with h5py.File(angle_lut_filename, "w") as h5f:
+        h5f.attrs["format_version"] = ANGLE_LUT_FORMAT_VERSION
+        h5f.attrs["path_normalization"] = "none"
+        h5f.attrs["source"] = f"Converted from {Path(secant_lut_filename).name} by pyspectral"
+        h5f.attrs["description"] = (
+            "Atmospheric path reflectance as a fraction, not normalised by any air mass: it is the reflectance "
+            "relative to the solar irradiance on a surface perpendicular to the sun's rays. Multiply by the air "
+            "mass used to normalise the observations to get the correction. Sun zenith angle rows listed in "
+            "rebuilt_sun_zenith_angles were interpolated linearly in angle from their neighbours.")
+        h5f.attrs["rebuilt_sun_zenith_angles"] = sun_zenith[~usable]
+        h5f.create_dataset("wavelengths", data=wavelengths.astype(dtype))
+        h5f.create_dataset("sun_zenith_angle", data=sun_zenith.astype(dtype)).attrs["units"] = "degrees"
+        h5f.create_dataset("azimuth_difference", data=azidiff.astype(dtype)).attrs["units"] = "degrees"
+        h5f.create_dataset("satellite_zenith_angle", data=sat_zenith.astype(dtype)).attrs["units"] = "degrees"
+        refl = h5f.create_dataset("reflectance", data=path_refl.astype(dtype))
+        refl.attrs.update(refl_attrs)
+
+
+def _secant_to_angle(secant, decimals=None):
+    """Get the zenith angle in degrees from its secant, which is negative above 90 degrees."""
+    with np.errstate(divide="ignore"):
+        angle = np.rad2deg(np.arccos(1. / secant))
+    if decimals is not None:
+        angle = np.round(angle, decimals)
+    return angle
+
+
+def _check_strictly_increasing(coordinate, name):
+    if not (np.isfinite(coordinate).all() and (np.diff(coordinate) > 0).all()):
+        raise ValueError(f"The {name} of a Rayleigh LUT must be finite and distinct, got {coordinate}")
+
+
+def _rebuild_unusable_sun_zenith_rows(path_refl, sun_zenith, usable):
+    """Interpolate the unusable sun zenith angle rows linearly in angle from the nearest usable rows."""
+    usable_idx = np.flatnonzero(usable)
+    for row in np.flatnonzero(~usable):
+        below = usable_idx[usable_idx < row]
+        above = usable_idx[usable_idx > row]
+        if below.size == 0 or above.size == 0:
+            raise ValueError(f"Can't rebuild the LUT row at sun zenith angle {sun_zenith[row]}: "
+                             "it has no usable neighbours on both sides.")
+        lower, upper = below[-1], above[0]
+        weight = (sun_zenith[row] - sun_zenith[lower]) / (sun_zenith[upper] - sun_zenith[lower])
+        path_refl[:, row] = (1 - weight) * path_refl[:, lower] + weight * path_refl[:, upper]
+        LOG.info("Sun zenith angle row at %g degrees rebuilt by interpolation between %g and %g degrees",
+                 sun_zenith[row], sun_zenith[lower], sun_zenith[upper])
+    return path_refl
