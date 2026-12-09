@@ -240,12 +240,26 @@ class Rayleigh(RayleighConfigBaseClass):
     @staticmethod
     def _interp_path_reflectance_by_angles(sun_zenith, sat_zenith, azidiff,
                                            path_refl, reflectance_lut_filename):
-        """Interpolate the un-normalised path reflectance of an angle-axis LUT, in percent."""
+        """Interpolate the un-normalised path reflectance in percent, from a LUT in either format."""
+        if not lut_has_angle_axes(reflectance_lut_filename):
+            return Rayleigh._unnormalised_rayleigh_refl_by_angles(sun_zenith, sat_zenith, azidiff,
+                                                                  path_refl, reflectance_lut_filename)
         azid_coord, satz_coord, sunz_coord = get_path_reflectance_lut_axes_from_file(reflectance_lut_filename)
         axes = tuple(coord.astype(path_refl.dtype, copy=False) for coord in (sunz_coord, azid_coord, satz_coord))
         res = _multilinear_interpolation(axes, path_refl,
                                          (np.nan_to_num(sun_zenith), 180 - azidiff, np.nan_to_num(sat_zenith)))
         res *= 100
+        return res
+
+    @staticmethod
+    def _unnormalised_rayleigh_refl_by_angles(sun_zenith, sat_zenith, azidiff,
+                                              rayleigh_refl, reflectance_lut_filename):
+        """Interpolate a LUT in the original format and take its 1 / cos(sun zenith angle) normalisation out."""
+        res = Rayleigh._interp_rayleigh_refl_by_angles(sun_zenith, sat_zenith, azidiff,
+                                                       rayleigh_refl, reflectance_lut_filename)
+        sunz_sec_coord = get_reflectance_lut_from_file(reflectance_lut_filename)[2].astype(rayleigh_refl.dtype)
+        sun_zenith = _clip_angles_inside_coordinate_range(sun_zenith, sunz_sec_coord.max())
+        res *= np.cos(np.deg2rad(sun_zenith))
         return res
 
     def get_reflectance(self, sun_zenith, sat_zenith, azidiff,
@@ -423,6 +437,17 @@ def get_reflectance_lut_from_file(lut_filename):
         sun_zenith_secant = sun_zenith_secant[:]
 
     return azidiff, satellite_zenith_secant, sun_zenith_secant
+
+
+def lut_has_angle_axes(lut_filename):
+    """Tell whether a LUT file is in the format with zenith angle axes and an un-normalised path reflectance.
+
+    The alternative is the original format, with zenith secant axes and a
+    path reflectance normalised by the cosine of the sun zenith angle.
+
+    """
+    with h5py.File(lut_filename, 'r') as h5f:
+        return 'sun_zenith_angle' in h5f
 
 
 def get_path_reflectance_lut_axes_from_file(lut_filename):
