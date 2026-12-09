@@ -92,7 +92,8 @@ def _multilinear_interpolation(axes, values, points):
     return res.reshape(shape)
 
 
-#: Configuration option giving local LUT files to use instead of the downloaded ones: ``{aerosol type: {atmosphere: path}}``
+#: Configuration option giving local LUT files to use instead of the downloaded ones:
+#: ``{aerosol type: {atmosphere: path}}``
 LUT_FILES_CONFIG_OPTION = "rayleigh_lut_files"
 
 #: Sun zenith angle in degrees above which :meth:`Rayleigh.get_reflectance` freezes the path of an angle-axis LUT
@@ -165,7 +166,25 @@ class Rayleigh(RayleighConfigBaseClass):
     """
 
     def __init__(self, platform_name, sensor, **kwargs):
-        """Initialize class and determine LUT to use."""
+        """Initialize class and determine LUT to use.
+
+        Args:
+            platform_name: Name of the satellite.
+            sensor: Name of the instrument.
+            atmosphere: Standard atmosphere of the LUT. Defaults to "us-standard".
+            aerosol_type: Aerosol type of the LUT. Defaults to "marine_clean_aerosol".
+            lut_filename: LUT file to use instead of the downloaded one for
+                the atmosphere and aerosol type. It can be in the original
+                format or in the angle format, see
+                :func:`convert_lut_to_angle_format`. The
+                ``rayleigh_lut_files`` configuration option does the same.
+            max_sun_zenith: Sun zenith angle in degrees above which
+                :meth:`get_reflectance` keeps the normalised path constant
+                when the LUT is in the angle format. Defaults to 88, must be
+                below 90. LUTs in the original format are limited by their
+                largest sun zenith secant instead.
+
+        """
         atm_type = kwargs.get('atmosphere', 'us-standard')
         aerosol_type = kwargs.get('aerosol_type', 'marine_clean_aerosol')
 
@@ -408,7 +427,7 @@ class Rayleigh(RayleighConfigBaseClass):
 
 
 def _get_configured_lut_filename(aerosol_type, atm_type):
-    """Get the LUT file that the ``rayleigh_lut_files`` configuration option gives for an aerosol type and atmosphere."""
+    """Get the LUT file that the ``rayleigh_lut_files`` configuration option gives for an aerosol type/atmosphere."""
     atmosphere_files = (get_config().get(LUT_FILES_CONFIG_OPTION) or {}).get(aerosol_type) or {}
     for atmosphere, lut_filename in atmosphere_files.items():
         if atmosphere.replace(' ', '_') == atm_type.replace(' ', '_'):

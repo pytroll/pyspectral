@@ -764,7 +764,8 @@ def angle_lut_rayleigh(angle_lut_dir):
 
 def _expected_path_percent(sun_angle, azimuth, sat_angle):
     """Get the path reflectance in percent that the synthetic LUT was made from, for 500 nm."""
-    return 100 * _synthetic_path_reflectance([sun_angle], [sat_angle])[WVL_500, 0, list(SYNTH_AZIMUTHS).index(azimuth), 0]
+    azimuth_index = list(SYNTH_AZIMUTHS).index(azimuth)
+    return 100 * _synthetic_path_reflectance([sun_angle], [sat_angle])[WVL_500, 0, azimuth_index, 0]
 
 
 class TestPathReflectanceFromAngleLUT:
@@ -1062,8 +1063,10 @@ class TestLocalLUTFile:
         download.assert_not_called()
         assert rayl.reflectance_lut_filename == lut_path
 
-    @pytest.mark.parametrize(("atmosphere", "aerosol_type"), [("us-standard", "rayleigh_only"),
-                                                             ("midlatitude summer", "desert_aerosol")])
+    @pytest.mark.parametrize(
+        ("atmosphere", "aerosol_type"),
+        [("us-standard", "rayleigh_only"), ("midlatitude summer", "desert_aerosol")],
+    )
     def test_configured_lut_file_is_only_for_its_aerosol_type_and_atmosphere(self, tmp_path, atmosphere, aerosol_type):
         """Test that the other LUTs are still the downloaded ones."""
         lut_files = {"rayleigh_only": {"midlatitude summer": str(tmp_path / "my_lut.h5")}}
