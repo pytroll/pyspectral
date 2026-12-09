@@ -790,7 +790,7 @@ class TestPathReflectanceFromAngleLUT:
     def test_linear_in_angle_between_nodes(self, angle_lut_rayleigh):
         """Test the interpolation between nodes that are not evenly spaced."""
         res = angle_lut_rayleigh.get_path_reflectance(
-            np.array([86., 30.]), np.array([0., 65.]), np.array([180., 180.]), 0.5)
+            np.array([86., 30.]), np.array([0., 70.]), np.array([180., 180.]), 0.5)
         expected = [0.75 * _expected_path_percent(85., 0., 0.) + 0.25 * _expected_path_percent(89., 0., 0.),
                     0.25 * (_expected_path_percent(0., 0., 60.) + _expected_path_percent(60., 0., 60.) +
                             _expected_path_percent(0., 0., 80.) + _expected_path_percent(60., 0., 80.))]

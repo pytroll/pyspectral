@@ -237,9 +237,61 @@ class Rayleigh(RayleighConfigBaseClass):
         res *= 100
         return res.reshape(sunzsec.shape)
 
+    @staticmethod
+    def _interp_path_reflectance_by_angles(sun_zenith, sat_zenith, azidiff,
+                                           path_refl, reflectance_lut_filename):
+        """Interpolate the un-normalised path reflectance of an angle-axis LUT, in percent."""
+        azid_coord, satz_coord, sunz_coord = get_path_reflectance_lut_axes_from_file(reflectance_lut_filename)
+        axes = tuple(coord.astype(path_refl.dtype, copy=False) for coord in (sunz_coord, azid_coord, satz_coord))
+        res = _multilinear_interpolation(axes, path_refl,
+                                         (np.nan_to_num(sun_zenith), 180 - azidiff, np.nan_to_num(sat_zenith)))
+        res *= 100
+        return res
+
     def get_reflectance(self, sun_zenith, sat_zenith, azidiff,
                         band_name_or_wavelength, redband=None):
         """Get the reflectance from the three sun-sat angles."""
+        return self._get_reflectance(self._interp_rayleigh_refl_by_angles, sun_zenith, sat_zenith, azidiff,
+                                     band_name_or_wavelength, redband)
+
+    def get_path_reflectance(self, sun_zenith, sat_zenith, azidiff,
+                             band_name_or_wavelength, redband=None, airmass=None):
+        r"""Get the atmospheric path reflectance without air mass normalisation, in percent.
+
+        This is the path reflectance relative to the solar irradiance on a
+        surface perpendicular to the sun's rays, that is
+        :math:`\pi L / E_0` and not :math:`\pi L / (E_0 \cos\theta_0)`
+        as returned by :meth:`get_reflectance`. It stays finite and smooth
+        through the terminator, so it is what to use at low sun: multiply it
+        by the air mass with which the observations were normalised, which
+        can be passed as ``airmass``, and subtract the result from them.
+
+        Angles outside of the LUT's axes are clipped to the range of the axes,
+        and invalid (NaN) angles are treated as zero, as in
+        :meth:`get_reflectance`. Beyond the largest sun zenith angle of the
+        LUT the path therefore stays at the value of the LUT's last row.
+
+        Args:
+            sun_zenith: Sun zenith angles in degrees. They may exceed 90 degrees.
+            sat_zenith: Satellite zenith angles in degrees.
+            azidiff: Sun-satellite azimuth difference angles in degrees.
+            band_name_or_wavelength: Band name, or effective wavelength in micrometers.
+            redband: Optional reflectances in percent of a red band, to
+                reduce the path reflectance over bright scenes like
+                :meth:`get_reflectance` does.
+            airmass: Optional array of the shape of the angles to multiply
+                the path reflectance with, for example the Li and Shibata
+                (2006) air mass that the observations were normalised with.
+
+        Returns:
+            The path reflectance in percent, clipped to the range 0 to 100.
+
+        """
+        return self._get_reflectance(self._interp_path_reflectance_by_angles, sun_zenith, sat_zenith, azidiff,
+                                     band_name_or_wavelength, redband, airmass)
+
+    def _get_reflectance(self, interp_by_angles, sun_zenith, sat_zenith, azidiff,
+                         band_name_or_wavelength, redband=None, airmass=None):
         # if the user gave us non-dask arrays we'll use the dask
         # version of the algorithm but return numpy arrays back
         compute = da is not None and not isinstance(sun_zenith, da.Array)
@@ -257,7 +309,7 @@ class Rayleigh(RayleighConfigBaseClass):
             res = zeros_like(repr_arr)
         else:
             rayleigh_refl = rayleigh_refl.astype(repr_arr.dtype, copy=False)
-            res = _map_blocks_or_direct_call(self._interp_rayleigh_refl_by_angles,
+            res = _map_blocks_or_direct_call(interp_by_angles,
                                              sun_zenith, sat_zenith, azidiff, rayleigh_refl,
                                              self.reflectance_lut_filename,
                                              meta=np.array((), dtype=repr_arr.dtype),
@@ -271,8 +323,10 @@ class Rayleigh(RayleighConfigBaseClass):
                                              dtype=res.dtype,
                                              chunks=getattr(res, "chunks", None))
 
+        if airmass is not None:
+            res = (res * airmass).astype(res.dtype)
         res = np.clip(res, 0, 100)
-        if compute:
+        if compute and da is not None and isinstance(res, da.Array):
             res = res.compute()
         return res
 
@@ -369,6 +423,23 @@ def get_reflectance_lut_from_file(lut_filename):
         sun_zenith_secant = sun_zenith_secant[:]
 
     return azidiff, satellite_zenith_secant, sun_zenith_secant
+
+
+def get_path_reflectance_lut_axes_from_file(lut_filename):
+    """Get the axes of a LUT in the angle format.
+
+    Returns the azimuth difference angles, the satellite zenith angles and
+    the sun zenith angles, all in degrees, like
+    :func:`get_reflectance_lut_from_file` returns the azimuth difference and
+    the zenith secants of a LUT in the original format.
+
+    """
+    with h5py.File(lut_filename, 'r') as h5f:
+        azidiff = h5f['azimuth_difference'][:]
+        satellite_zenith_angle = h5f['satellite_zenith_angle'][:]
+        sun_zenith_angle = h5f['sun_zenith_angle'][:]
+
+    return azidiff, satellite_zenith_angle, sun_zenith_angle
 
 
 def check_and_download(dry_run=False, aerosol_types=None):
