@@ -881,3 +881,51 @@ class TestPathReflectanceFromAngleLUT:
         plain = angle_lut_rayleigh.get_path_reflectance(*angles, 0.5)
         res = angle_lut_rayleigh.get_path_reflectance(*angles, 0.5, redband=np.array([10., 60., 100.]))
         np.testing.assert_allclose(res, plain * [1., 0.5, 0.], rtol=1e-12)
+
+
+@pytest.fixture
+def secant_lut_rayleigh(tmp_path):
+    """Get a Rayleigh object using a synthetic LUT in the original format, reaching to 87.7 and 70.5 degrees."""
+    sun_secants = np.linspace(1., 24.75, 20)
+    sat_secants = np.linspace(1., 3., 5)
+    _write_secant_lut(_lut_path(tmp_path), sun_secants, sat_secants,
+                      _synthetic_normalised_reflectance(sun_secants, sat_secants))
+    with _rayleigh_with_lut_dir(tmp_path) as rayl:
+        yield rayl
+
+
+class TestPathReflectanceFromSecantLUT:
+    """Test getting the un-normalised path reflectance from a LUT in the original format."""
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("use_dask", [False, True])
+    def test_is_reflectance_times_cosine(self, secant_lut_rayleigh, dtype, use_dask):
+        """Test that the normalisation of the LUT is taken out again."""
+        sun_zenith = np.array([0., 30., 60., 75., 87.], dtype=dtype)
+        sat_zenith = np.array([0., 20., 40., 60., 70.], dtype=dtype)
+        azidiff = np.array([0., 45., 90., 135., 180.], dtype=dtype)
+        normalised = secant_lut_rayleigh.get_reflectance(sun_zenith, sat_zenith, azidiff, 0.5)
+        args = [sun_zenith, sat_zenith, azidiff]
+        if use_dask:
+            args = [da.from_array(arr, chunks=2) for arr in args]
+
+        res = secant_lut_rayleigh.get_path_reflectance(*args, 0.5)
+
+        if use_dask:
+            assert isinstance(res, da.Array)
+            assert res.chunks == ((2, 2, 1),)
+            res = res.compute()
+        assert res.dtype == dtype
+        np.testing.assert_allclose(res, normalised * np.cos(np.deg2rad(sun_zenith)), rtol=1e-6)
+        assert (res > 0).all()
+
+    def test_frozen_beyond_the_axes(self, secant_lut_rayleigh):
+        """Test that the path stays at the value of the last sun and view angles of the LUT."""
+        max_sun_zenith = np.rad2deg(np.arccos(1 / 24.75))
+        max_sat_zenith = np.rad2deg(np.arccos(1 / 3.))
+        at_the_edge = secant_lut_rayleigh.get_path_reflectance(
+            np.array([max_sun_zenith]), np.array([max_sat_zenith]), np.array([90.]), 0.5)
+        res = secant_lut_rayleigh.get_path_reflectance(
+            np.array([88., 90., 95., np.nan]), np.array([75., 89., 89., 89.]), np.array([90., 90., 90., 90.]), 0.5)
+        np.testing.assert_allclose(res[:3], np.repeat(at_the_edge, 3), rtol=1e-12)
+        assert np.isfinite(res).all()
