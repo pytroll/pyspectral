@@ -684,3 +684,45 @@ class TestConvertLUTToAngleFormat:
         lut = _read_lut(tmp_path / "angle.h5")
         np.testing.assert_allclose(lut["sun_zenith_angle"], SYNTH_SUN_ANGLES, rtol=0, atol=1e-10)
         np.testing.assert_allclose(lut["reflectance"][:, [0, 3, 6]], path_refl[:, [0, 3, 6]], rtol=1e-12, atol=1e-15)
+
+
+class TestMultilinearInterpolation:
+    """Test the multilinear interpolation on axes with uneven steps."""
+
+    axes = (np.array([0., 10., 40.]), np.array([0., 90., 180.]), np.array([0., 60.]))
+    values = np.arange(18.).reshape((3, 3, 2)) ** 2
+
+    def _interpolate(self, *points, dtype=np.float64):
+        axes = tuple(axis.astype(dtype) for axis in self.axes)
+        points = tuple(np.array(point, dtype=dtype) for point in points)
+        return rayleigh._multilinear_interpolation(axes, self.values.astype(dtype), points)
+
+    def test_exact_at_nodes(self):
+        """Test that the values at the grid nodes are returned unchanged."""
+        res = self._interpolate([0., 10., 40., 10.], [0., 90., 180., 180.], [0., 60., 60., 0.])
+        np.testing.assert_array_equal(res, [0., 81., 289., 100.])
+
+    def test_linear_between_nodes_along_one_axis(self):
+        """Test that the interpolation is linear in the coordinate, not in the index."""
+        res = self._interpolate([20., 25., 10.], [0., 0., 30.], [0., 0., 60.])
+        # nodes used: (10, 0, 0) = 36, (40, 0, 0) = 144, (10, 0, 60) = 49, (10, 90, 60) = 81
+        np.testing.assert_allclose(res, [36. + (144. - 36.) / 3., 36. + (144. - 36.) / 2., 49. + (81. - 49.) / 3.],
+                                   rtol=1e-14)
+
+    def test_cell_centre_is_mean_of_corners(self):
+        """Test the interpolation in all three dimensions at once."""
+        res = self._interpolate([25.], [135.], [30.])
+        np.testing.assert_allclose(res, [self.values[1:, 1:, :].mean()], rtol=1e-14)
+
+    def test_points_outside_are_clipped_to_axis_range(self):
+        """Test that points outside of the grid get the value at the edge of the grid."""
+        res = self._interpolate([-5., 50., 10.], [0., 200., -10.], [0., 60., 75.])
+        np.testing.assert_array_equal(res, [0., 289., 49.])
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_dtype_and_shape_are_preserved(self, dtype):
+        """Test that the result has the dtype and the shape of the input."""
+        res = self._interpolate([[20., 25.], [10., 0.]], [[0., 0.], [30., 0.]], [[0., 0.], [60., 0.]], dtype=dtype)
+        assert res.dtype == dtype
+        assert res.shape == (2, 2)
+        np.testing.assert_allclose(res, [[72., 90.], [49. + 32. / 3., 0.]], rtol=1e-6)
