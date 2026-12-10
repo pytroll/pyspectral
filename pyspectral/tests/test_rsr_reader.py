@@ -1,4 +1,5 @@
 """Unit testing the generic rsr hdf5 reader."""
+
 from __future__ import annotations
 
 import unittest
@@ -47,14 +48,13 @@ RESULT_WVN_RSR = np.array([2529.38232422,  2533.8840332,  2540.390625,  2546.814
                            2719.94970703,  2727.43554688,  2734.8605957,  2742.37988281,
                            2749.9831543,  2757.48510742,  2765.21142578,  2768.24291992], dtype=np.float32)
 
-
 @pytest.mark.parametrize(
     "kwargs",
     [
         {"platform_name": "GOES-16"},
         {"instrument": "ABI"},
         {"filename": "/path/to/something", "instrument": "ABI"},
-    ]
+    ],
 )
 def test_get_rsr_invalid_args(kwargs):
     """Test invalid argument combinations cause errors."""
@@ -74,8 +74,8 @@ def test_convert(tmp_path):
     with mock_rsr(rsr_dir=tmp_path, return_value=return_value):
         test_rsr = RelativeSpectralResponse("EOS-Aqua", "modis")
         test_rsr.convert()
-        np.testing.assert_allclose(test_rsr.rsr["20"]["det-1"]["central_wavenumber"], 2647.397, atol=1e-3)
-        np.testing.assert_allclose(test_rsr.rsr["20"]["det-1"][WAVE_NUMBER], RESULT_WVN_RSR, 5)
+        np.testing.assert_allclose(test_rsr.rsr["20"]["det-1"]["central_wavenumber"], 2647.397, atol=1e-3) # noqa: E501
+        np.testing.assert_allclose(test_rsr.rsr["20"]["det-1"][WAVE_NUMBER], RESULT_WVN_RSR, 5) # noqa: E501
         assert test_rsr._wavespace == WAVE_NUMBER
 
         with pytest.raises(NotImplementedError):
@@ -131,7 +131,7 @@ def test_get_band_from_wavelength(tmp_path):
         assert test_rsr.get_bandname_from_wavelength(3.75) == "20"
 
 
-def test_metadata_from_hdf5_with_filename(tmp_path):
+def test_metadata_from_hdf5_with_filename(tmp_path, caplog):
     """Test metadata is accepted from HDF5 file when using a filename directly."""
     import h5py
 
@@ -157,13 +157,46 @@ def test_metadata_from_hdf5_with_filename(tmp_path):
     assert test_rsr.description == "ABCD"
     assert test_rsr.platform_name == "GOES-16"
     assert test_rsr.instrument == "abi"  # guessed from platform_name in file
+    assert not caplog.records
     assert test_rsr.band_names == band_names
     assert test_rsr.filename == filename
     for band_name, band_cwl in zip(band_names, band_central_wvl):
         assert test_rsr.rsr[band_name]["det-1"]["central_wavelength"] == band_cwl
         # scaling and unscaling causes small differences in wavelength to not be *exactly* equal
-        np.testing.assert_almost_equal(test_rsr.rsr[band_name]["det-1"]["wavelength"], (wvl + band_cwl))
+        np.testing.assert_almost_equal(test_rsr.rsr[band_name]["det-1"]["wavelength"], (wvl + band_cwl)) # noqa: E501
         np.testing.assert_equal(test_rsr.rsr[band_name]["det-1"]["response"], response)
+
+
+def test_missing_sensor_with_unknown_platform(tmp_path):
+    """Test that an unknown platform cannot supply the missing sensor name."""
+    import h5py
+
+    filename = tmp_path / "my_file.h5"
+    with h5py.File(filename, "w") as h:
+        h.attrs["band_names"] = []
+        h.attrs["description"] = "ABCD"
+        h.attrs["platform_name"] = "unknown"
+
+    with pytest.raises(
+        ValueError, match=r"my_file\.h5: no sensor name is specified"
+    ) as exc_info:
+        RelativeSpectralResponse(filename=filename)
+    assert "Cannot determine the instrument for RSR file" in str(exc_info.value)
+
+
+def test_missing_sensor_with_multiple_instruments(tmp_path, caplog):
+    """Test that the fallback warns when a platform has multiple instruments."""
+    import h5py
+
+    filename = tmp_path / "my_file.h5"
+    with h5py.File(filename, "w") as h:
+        h.attrs["band_names"] = []
+        h.attrs["description"] = "ABCD"
+        h.attrs["platform_name"] = "Sentinel-3A"
+
+    test_rsr = RelativeSpectralResponse(filename=filename)
+    assert test_rsr.instrument == ["olci", "slstr"]
+    assert "No sensor name specified in HDF5 file for Sentinel-3A" in caplog.text
 
 
 def test_platform_missing_sat_number(tmp_path):
@@ -179,6 +212,7 @@ def test_platform_missing_sat_number(tmp_path):
         h.attrs["band_names"] = band_names
         h.attrs["description"] = "ABCD"
         h.attrs["platform"] = "eos"
+        h.attrs["sensor"] = "modis"
 
         for band_name, band_cwl in zip(band_names, band_central_wvl):
             band_group = h.create_group(band_name)
@@ -226,7 +260,7 @@ def test_metadata_via_sat_number(tmp_path):
         ("M1", 0),
         ("M01", 0),
         ("VIS006", 1),
-    ]
+    ],
 )
 def test_rsr_dict(band_name, exp_value):
     """Test finding correct band names from utils dicts."""
@@ -238,33 +272,35 @@ def test_rsr_dict(band_name, exp_value):
 
 def test_rsr_dict_incorrect_band_alias():
     """Check exception raised if incorrect band name given."""
-    test_rsr = RSRDict(instrument='viirs')
+    test_rsr = RSRDict(instrument="viirs")
 
     with pytest.raises(KeyError):
-        _ = test_rsr['VIS030']
+        _ = test_rsr["VIS030"]
 
 
 def test_rsr_unconfigured_sensor():
     """Test RSRDict finds generic band conversions when specific sensor is not configured."""
     test_rsr = RSRDict(instrument="i dont exist")
     test_rsr["ch1"] = 2
-    assert test_rsr['1'] == 2
+    assert test_rsr["1"] == 2
 
 
 @pytest.mark.parametrize(
     ("platform_name", "instrument", "exp_filename", "exp_instrument"),
     [
-        ('FY-3D', 'mersi-2', 'rsr_mersi2_FY-3D.h5', 'mersi2'),
-        ('TIROS-N', 'avhrr-1', 'rsr_avhrr1_TIROS-N.h5', 'avhrr1'),
-        ('NOAA-12', 'avhrr-2', 'rsr_avhrr2_NOAA-12.h5', 'avhrr2'),
-        ('NOAA-12', 'avhrr/2', 'rsr_avhrr2_NOAA-12.h5', 'avhrr2'),
-        ('NOAA-19', 'avhrr/3', 'rsr_avhrr3_NOAA-19.h5', 'avhrr3'),
-        ('GOES-16', 'abi', 'rsr_abi_GOES-16.h5', 'abi'),
-        ('GOES-16', 'ABI', 'rsr_abi_GOES-16.h5', 'abi'),
-        ('GOES-18', 'AbI', 'rsr_abi_GOES-18.h5', 'abi'),
-    ]
+        ("FY-3D", "mersi-2", "rsr_mersi2_FY-3D.h5", "mersi2"),
+        ("TIROS-N", "avhrr-1", "rsr_avhrr1_TIROS-N.h5", "avhrr1"),
+        ("NOAA-12", "avhrr-2", "rsr_avhrr2_NOAA-12.h5", "avhrr2"),
+        ("NOAA-12", "avhrr/2", "rsr_avhrr2_NOAA-12.h5", "avhrr2"),
+        ("NOAA-19", "avhrr/3", "rsr_avhrr3_NOAA-19.h5", "avhrr3"),
+        ("GOES-16", "abi", "rsr_abi_GOES-16.h5", "abi"),
+        ("GOES-16", "ABI", "rsr_abi_GOES-16.h5", "abi"),
+        ("GOES-18", "AbI", "rsr_abi_GOES-18.h5", "abi"),
+    ],
 )
-def test_get_rsr_from_platform_and_instrument(tmp_path, platform_name, instrument, exp_filename, exp_instrument):
+def test_get_rsr_from_platform_and_instrument(
+    tmp_path, platform_name, instrument, exp_filename, exp_instrument
+):
     """Test getting the rsr filename correct when specifying the platform and instrument names."""
     with mock_rsr(rsr_dir=tmp_path):
         test_rsr = RelativeSpectralResponse(platform_name, instrument)
@@ -293,6 +329,7 @@ def test_rsr_download_from_platform_and_instrument(tmp_path, version):
 def test_check_and_download(tmp_path, version, exp_download):
     """Test that check_and_download only downloads when necessary."""
     from pyspectral.rsr_reader import check_and_download
+
     with (mock_rsr(rsr_dir=tmp_path, download_from_internet=True, rsr_data_version=version),
           unittest.mock.patch("pyspectral.rsr_reader.download_rsr") as download):
         check_and_download()
