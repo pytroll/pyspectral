@@ -1,5 +1,6 @@
 """Atmospheric correction of shortwave imager bands in the wavelength range 400 to 800 nm."""
 
+import functools
 import itertools
 import logging
 import numbers
@@ -19,6 +20,7 @@ from geotiepoints.multilinear import MultilinearInterpolator
 from pyspectral import atm_transmittance
 from pyspectral.config import get_config
 from pyspectral.rsr_reader import RelativeSpectralResponse
+from pyspectral.solar import SolarIrradianceSpectrum
 from pyspectral.utils import (
     AEROSOL_TYPES,
     ATM_CORRECTION_LUT_VERSION,
@@ -200,6 +202,7 @@ class Rayleigh(RayleighConfigBaseClass):
             raise ValueError(f"max_sun_zenith must be between 0 and 90 degrees, got {self.max_sun_zenith}")
 
         super(Rayleigh, self).__init__(aerosol_type, atm_type)
+        self._band_properties = {}
         self.sensor = normalize_sensor(platform_name, sensor)
         self.platform_name = platform_name
 
@@ -413,8 +416,47 @@ class Rayleigh(RayleighConfigBaseClass):
             res = res.compute()
         return res
 
+    def get_rayleigh_optical_depth(self, band_name_or_wavelength):
+        """Get the Rayleigh optical depth of the atmosphere at sea level for a band.
+
+        For a band name, the optical depth of Bodhaine et al. (1999) is
+        averaged over the relative spectral response of the band, weighted
+        with the solar irradiance. For a wavelength in micrometers, it is
+        the optical depth at that wavelength.
+
+        """
+        return self._get_band_properties(band_name_or_wavelength)[0]
+
+    def get_ozone_absorption_coefficient(self, band_name_or_wavelength):
+        """Get the absorption coefficient of ozone in 1 / atm-cm for a band.
+
+        For a band name, the coefficient is averaged over the relative
+        spectral response of the band, weighted with the solar irradiance.
+        For a wavelength in micrometers, it is the coefficient at that
+        wavelength.
+
+        """
+        return self._get_band_properties(band_name_or_wavelength)[1]
+
+    def _get_band_properties(self, band_name_or_wavelength):
+        """Get the Rayleigh optical depth at sea level and the ozone absorption coefficient of a band."""
+        if band_name_or_wavelength not in self._band_properties:
+            if isinstance(band_name_or_wavelength, numbers.Real):
+                properties = (atm_transmittance.rayleigh_optical_depth(band_name_or_wavelength),
+                              atm_transmittance.ozone_absorption_coefficient(band_name_or_wavelength))
+            else:
+                wavelength, response = _get_rsr_from_band_name(self.platform_name, self.sensor,
+                                                               band_name_or_wavelength)
+                solar_wavelength, solar_irradiance = _get_solar_irradiance_spectrum()
+                irradiance = np.interp(wavelength, solar_wavelength, solar_irradiance)
+                properties = (
+                    atm_transmittance.band_rayleigh_optical_depth(wavelength, response, irradiance),
+                    atm_transmittance.band_ozone_absorption_coefficient(wavelength, response, irradiance))
+            self._band_properties[band_name_or_wavelength] = tuple(float(value) for value in properties)
+        return self._band_properties[band_name_or_wavelength]
+
     def get_corrected_reflectance(self, refl, sun_zenith, sat_zenith, azidiff, band_name_or_wavelength, *,
-                                  sun_airmass=None, airmass="li_shibata", surface_height=None,
+                                  sun_airmass=None, sat_airmass=None, airmass="li_shibata", surface_height=None,
                                   transmittance=True, ozone_correction=True, elevation=True, spherical_albedo=True,
                                   redband=None, return_path=False):
         """Correct top of atmosphere reflectances for the atmosphere.
@@ -426,13 +468,15 @@ class Rayleigh(RayleighConfigBaseClass):
             azidiff: Sun-satellite azimuth difference angles in degrees.
             band_name_or_wavelength: Band name, or effective wavelength in micrometers.
             sun_airmass: The air mass that the reflectances were normalised with.
-            airmass: The air mass to compute when ``sun_airmass`` is not
-                given: "li_shibata" or "plane".
+            sat_airmass: The air mass of the path to the satellite.
+            airmass: The air mass to compute when ``sun_airmass`` or
+                ``sat_airmass`` is not given: "li_shibata" or "plane".
             surface_height: Height of the surface in meters, an array or a number.
-            transmittance: Not implemented yet, must be False.
+            transmittance: Divide by the Rayleigh transmittance on the way down and up.
             ozone_correction: Not implemented yet, must be False.
-            elevation: Scale the path with the pressure at the height of the surface.
-            spherical_albedo: Not implemented yet, must be False.
+            elevation: Scale the path and the optical depth with the
+                pressure at the height of the surface.
+            spherical_albedo: Correct for the spherical albedo of the atmosphere.
             redband: Optional reflectances in percent of a red band, to
                 reduce the correction over bright scenes.
             return_path: Also return the path reflectance that was subtracted.
@@ -445,11 +489,11 @@ class Rayleigh(RayleighConfigBaseClass):
         """
         if airmass not in AIRMASS_FUNCTIONS:
             raise ValueError(f"Unknown air mass '{airmass}', must be one of {sorted(AIRMASS_FUNCTIONS)}")
-        if transmittance or ozone_correction or spherical_albedo:
-            raise NotImplementedError("Only the subtraction of the path reflectance is implemented")
+        if ozone_correction:
+            raise NotImplementedError("The ozone correction is not implemented")
 
         arrays = _as_one_array_type(refl=refl, sun_zenith=sun_zenith, sat_zenith=sat_zenith, azidiff=azidiff,
-                                    sun_airmass=sun_airmass, redband=redband,
+                                    sun_airmass=sun_airmass, sat_airmass=sat_airmass, redband=redband,
                                     surface_height=surface_height if elevation else None)
         refl = arrays["refl"]
         angles = (arrays["sun_zenith"], arrays["sat_zenith"], arrays["azidiff"])
@@ -462,30 +506,43 @@ class Rayleigh(RayleighConfigBaseClass):
             path = self._get_reflectance(self._interp_path_reflectance_by_angles, *angles, band_name_or_wavelength)
             path_is_normalised = False
 
-        path = _call_on_blocks(self._normalise_and_scale_path, path, arrays["sun_zenith"], arrays["sun_airmass"],
-                               arrays["surface_height"], airmass=airmass, path_is_normalised=path_is_normalised,
-                               out_dtype=refl.dtype)
-        res = _call_on_blocks(self._correct_reflectance, refl, path, arrays["redband"])
+        geometry = (arrays["sun_zenith"], arrays["sat_zenith"], arrays["sun_airmass"], arrays["sat_airmass"],
+                    arrays["surface_height"])
+        settings = {"airmass": airmass, "max_zenith": self.max_sun_zenith}
+        path = _call_on_blocks(self._normalise_and_scale_path, path, *geometry,
+                               path_is_normalised=path_is_normalised, out_dtype=refl.dtype, **settings)
+        optical_depth = self.get_rayleigh_optical_depth(band_name_or_wavelength)
+        res = _call_on_blocks(self._correct_reflectance, refl, path, *geometry, arrays["redband"],
+                              optical_depth=optical_depth, transmittance=transmittance,
+                              spherical_albedo=spherical_albedo, **settings)
         return (res, path) if return_path else res
 
     @staticmethod
-    def _normalise_and_scale_path(path, sun_zenith, sun_airmass, surface_height, airmass, path_is_normalised,
-                                  out_dtype):
+    def _normalise_and_scale_path(path, sun_zenith, sat_zenith, sun_airmass, sat_airmass, surface_height,
+                                  airmass, max_zenith, path_is_normalised, out_dtype):
         """Get the path as it is in the observations of one block of data: for their air mass and surface height."""
         if not path_is_normalised:
-            if sun_airmass is None:
-                sun_airmass = AIRMASS_FUNCTIONS[airmass](np.cos(np.deg2rad(sun_zenith)))
-            path = path * sun_airmass
+            path = path * _get_airmass(sun_zenith, sun_airmass, airmass, max_zenith)
         if surface_height is not None:
             path = path * atm_transmittance.pressure_ratio(surface_height)
         return path.astype(out_dtype, copy=False)
 
     @staticmethod
-    def _correct_reflectance(refl, path, redband):
+    def _correct_reflectance(refl, path, sun_zenith, sat_zenith, sun_airmass, sat_airmass, surface_height, redband,
+                             airmass, max_zenith, optical_depth, transmittance, spherical_albedo):
         """Correct the reflectances of one block of data."""
+        surface = refl - path
+        if transmittance or spherical_albedo:
+            optical_depth = optical_depth * atm_transmittance.pressure_ratio(surface_height)
+        if transmittance:
+            for zenith, given_airmass in ((sun_zenith, sun_airmass), (sat_zenith, sat_airmass)):
+                mu = 1 / _get_airmass(zenith, given_airmass, airmass, max_zenith)
+                surface = surface / atm_transmittance.rayleigh_transmittance(optical_depth, mu)
+        if spherical_albedo:
+            surface = surface / (1 + surface / 100 * atm_transmittance.spherical_albedo(optical_depth))
         if redband is not None:
-            path = _bright_blend_weight(redband) * path
-        return (refl - path).astype(refl.dtype, copy=False)
+            surface = refl - _bright_blend_weight(redband) * (refl - surface)
+        return surface.astype(refl.dtype, copy=False)
 
     @staticmethod
     def _relax_rayleigh_refl_correction_where_cloudy(redband, rayleigh_refl):
@@ -505,6 +562,21 @@ class Rayleigh(RayleighConfigBaseClass):
         # For low zenith factor can be greater than one, so we need to clip it into a sensible range.
         factor = np.clip(factor, 0, 1)
         return rayref * factor
+
+
+def _get_airmass(zenith, given_airmass, airmass, max_zenith):
+    """Get the air mass that was given, or else compute it from the zenith angle in degrees.
+
+    The plane-parallel air mass is limited to its value at ``max_zenith``
+    degrees, and taken at zenith for invalid (NaN) angles, as
+    :meth:`Rayleigh.get_reflectance` does.
+
+    """
+    if given_airmass is not None:
+        return given_airmass
+    if airmass == "plane":
+        zenith = np.clip(np.nan_to_num(zenith), 0, max_zenith)
+    return AIRMASS_FUNCTIONS[airmass](np.cos(np.deg2rad(zenith)))
 
 
 def _bright_blend_weight(redband):
@@ -571,6 +643,13 @@ def normalize_sensor(platform_name: str, sensor: str) -> str:
 
 
 def _get_rsr_wavelength_from_band_name(platform_name, sensor, band_name):
+    wvl, resp = _get_rsr_from_band_name(platform_name, sensor, band_name)
+    cwvl = get_central_wave(wvl, resp, weight=1. / wvl**4)
+    return cwvl
+
+
+def _get_rsr_from_band_name(platform_name, sensor, band_name):
+    """Get the wavelengths in micrometers and the relative spectral response of a band."""
     try:
         rsr = RelativeSpectralResponse(platform_name, sensor)
     except OSError:
@@ -580,10 +659,14 @@ def _get_rsr_wavelength_from_band_name(platform_name, sensor, band_name):
                (str(band_name), platform_name, sensor))
         raise KeyError(msg)
 
-    wvl = rsr.rsr[band_name]['det-1']['wavelength']
-    resp = rsr.rsr[band_name]['det-1']['response']
-    cwvl = get_central_wave(wvl, resp, weight=1. / wvl**4)
-    return cwvl
+    return rsr.rsr[band_name]['det-1']['wavelength'], rsr.rsr[band_name]['det-1']['response']
+
+
+@functools.lru_cache(maxsize=1)
+def _get_solar_irradiance_spectrum():
+    """Get the wavelengths in micrometers and the irradiances of the solar spectrum."""
+    solar = SolarIrradianceSpectrum()
+    return solar.wavelength, solar.irradiance
 
 
 def _get_wavelength_adjusted_lut_rayleigh_reflectance(lut_filename: Path, wvl: float) -> np.ndarray:
