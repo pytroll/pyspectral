@@ -1445,3 +1445,154 @@ class TestCorrectedReflectanceTransmittance:
         np.testing.assert_array_equal(res.compute(), expected)
         reference = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, **kwargs)
         np.testing.assert_allclose(expected, reference, rtol=2e-5 if dtype == np.float32 else 1e-13)
+
+
+K_O3_500 = atm.ozone_absorption_coefficient(0.5)
+
+
+class TestCorrectedReflectanceOzone:
+    """Test the correction for the absorption by ozone."""
+
+    def _correct(self, rayl, **kwargs):
+        return rayl.get_corrected_reflectance(*_corr_args(), 0.5, return_path=True, **_terms(ozone_correction=True),
+                                              **kwargs)
+
+    def test_path_is_unchanged_for_the_ozone_column_of_the_lut(self, any_lut_rayleigh):
+        """Test that the path is as in the LUT when the ozone column of the observations is that of the LUT."""
+        _, path = self._correct(any_lut_rayleigh, ozone=0.345, lut_ozone=0.345)
+        np.testing.assert_allclose(path, _li_shibata_path(any_lut_rayleigh), rtol=1e-13)
+        _, path = self._correct(any_lut_rayleigh, ozone=rayleigh.DEFAULT_LUT_OZONE_COLUMN)
+        np.testing.assert_allclose(path, _li_shibata_path(any_lut_rayleigh), rtol=1e-13)
+
+    def test_default_ozone_column_of_the_lut(self):
+        """Test the ozone column that is assumed for a LUT that does not tell: 380 Dobson units."""
+        assert rayleigh.DEFAULT_LUT_OZONE_COLUMN == 0.380
+
+    def test_signal_is_divided_by_the_ozone_transmittance(self, any_lut_rayleigh):
+        """Test that the transmittance is for the way down and up, and the default column 0.3 atm-cm."""
+        res, path = self._correct(any_lut_rayleigh, lut_ozone=0.3)
+        t_gas = np.exp(-K_O3_500 * 0.3 * (LI_SHIBATA_SUN + LI_SHIBATA_SAT))
+        np.testing.assert_allclose(res, (CORR_REFL - path) / t_gas, rtol=1e-13)
+        np.testing.assert_allclose(path, _li_shibata_path(any_lut_rayleigh), rtol=1e-13)
+        assert (res > CORR_REFL - path).all()
+
+    def test_path_carries_the_ozone_of_the_observations(self, any_lut_rayleigh):
+        """Test that the path is brought from the ozone column of the LUT to that of the observations."""
+        airmass = LI_SHIBATA_SUN + LI_SHIBATA_SAT
+        res, path = self._correct(any_lut_rayleigh, ozone=0.25, lut_ozone=0.4)
+        expected_path = _li_shibata_path(any_lut_rayleigh) * np.exp(K_O3_500 * (0.4 - 0.25) * airmass)
+        np.testing.assert_allclose(path, expected_path, rtol=1e-13)
+        np.testing.assert_allclose(res, (CORR_REFL - expected_path) / np.exp(-K_O3_500 * 0.25 * airmass), rtol=1e-13)
+        # less ozone than in the LUT: more path
+        assert (path > _li_shibata_path(any_lut_rayleigh)).all()
+
+    def test_ozone_column_can_be_an_array(self, any_lut_rayleigh):
+        """Test an ozone column for each pixel."""
+        ozone = np.array([[0.25, 0.3, 0.35], [0.4, 0.45, 0.5]])
+        res, _ = self._correct(any_lut_rayleigh, ozone=ozone)
+        for index in np.ndindex(ozone.shape):
+            expected, _ = self._correct(any_lut_rayleigh, ozone=float(ozone[index]))
+            np.testing.assert_allclose(res[index], expected[index], rtol=1e-13)
+
+    def test_ozone_column_from_the_lut_file(self, tmp_path):
+        """Test that the ozone column of the LUT is read from the ``ozone_column`` attribute, in Dobson units."""
+        import h5py
+
+        _write_angle_lut(_lut_path(tmp_path), SYNTH_SUN_ANGLES, SYNTH_WIDE_SAT_ANGLES,
+                         _synthetic_path_reflectance(SYNTH_SUN_ANGLES, SYNTH_WIDE_SAT_ANGLES))
+        with h5py.File(_lut_path(tmp_path), "a") as h5f:
+            h5f.attrs["ozone_column"] = 345.
+        with _rayleigh_with_lut_dir(tmp_path) as rayl:
+            assert rayl.lut_ozone_column == pytest.approx(0.345)
+            _, path = self._correct(rayl, ozone=0.345)
+            np.testing.assert_allclose(path, _li_shibata_path(rayl), rtol=1e-13)
+            _, path = self._correct(rayl, ozone=0.345, lut_ozone=0.4)
+            assert (path > _li_shibata_path(rayl)).all()
+
+    def test_lut_file_without_ozone_column(self, any_lut_rayleigh):
+        """Test that the default is used for a LUT without the attribute."""
+        assert any_lut_rayleigh.lut_ozone_column == rayleigh.DEFAULT_LUT_OZONE_COLUMN
+
+    def test_ozone_is_ignored_when_switched_off(self, any_lut_rayleigh):
+        """Test that the ozone columns have no effect without the ozone correction."""
+        res = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, ozone=0.5, lut_ozone=0.1, **ONLY_PATH)
+        np.testing.assert_array_equal(res, any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, **ONLY_PATH))
+
+    def test_band_coefficient_is_used(self, any_lut_rayleigh):
+        """Test that the band integrated absorption coefficient is used for a band."""
+        with _mocked_band(BAND_WAVELENGTH, BAND_RESPONSE):
+            k_o3 = any_lut_rayleigh.get_ozone_absorption_coefficient("green")
+            res, path = any_lut_rayleigh.get_corrected_reflectance(
+                *_corr_args(), "green", lut_ozone=0.3, return_path=True, **_terms(ozone_correction=True))
+        assert k_o3 != K_O3_500
+        t_gas = np.exp(-k_o3 * 0.3 * (LI_SHIBATA_SUN + LI_SHIBATA_SAT))
+        np.testing.assert_allclose(res, (CORR_REFL - path) / t_gas, rtol=1e-13)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_dask_is_lazy_and_like_numpy(self, any_lut_rayleigh, dtype):
+        """Test that dask input stays lazy and gives the same as numpy input in the same dtype."""
+        kwargs = dict(ozone=np.array([[0.25, 0.3, 0.35], [0.4, 0.45, 0.5]], dtype=dtype), return_path=True,
+                      **_terms(ozone_correction=True))
+        expected = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(dtype), 0.5, **kwargs)
+        results = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(dtype, use_dask=True), 0.5, **kwargs)
+        for res, exp in zip(results, expected, strict=True):
+            assert isinstance(res, da.Array)
+            assert res.chunks == ((1, 1), (2, 1))
+            assert res.dtype == dtype
+            assert exp.dtype == dtype
+            np.testing.assert_array_equal(res.compute(), exp)
+
+
+class TestCorrectedReflectanceAllTerms:
+    """Test the complete correction."""
+
+    HEIGHT = np.array([[0., 950., 4000.], [8000., np.nan, 100.]])
+
+    def _expected(self, rayl, red=None):
+        airmass = LI_SHIBATA_SUN + LI_SHIBATA_SAT
+        pressure = np.exp(-np.nan_to_num(self.HEIGHT) / 8000.)
+        tau = TAU_500 * pressure
+        path = (_li_shibata_path(rayl) * pressure
+                * np.exp(K_O3_500 * (rayleigh.DEFAULT_LUT_OZONE_COLUMN - 0.3) * airmass))
+        surface = (CORR_REFL - path) / 100 / np.exp(-K_O3_500 * 0.3 * airmass)
+        surface = surface / (atm.rayleigh_transmittance(tau, 1 / LI_SHIBATA_SUN)
+                             * atm.rayleigh_transmittance(tau, 1 / LI_SHIBATA_SAT))
+        surface = 100 * surface / (1 + surface * atm.spherical_albedo(tau))
+        if red is not None:
+            weight = np.clip(1 - (red - 20) / 80, 0, 1)
+            surface = weight * surface + (1 - weight) * CORR_REFL
+        return surface, path
+
+    def test_every_term_is_on_by_default(self, any_lut_rayleigh):
+        """Test the whole chain: path, ozone, transmittance and spherical albedo, at the height of the surface."""
+        res, path = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, surface_height=self.HEIGHT,
+                                                               return_path=True)
+        expected, expected_path = self._expected(any_lut_rayleigh)
+        np.testing.assert_allclose(path, expected_path, rtol=1e-13)
+        np.testing.assert_allclose(res, expected, rtol=1e-12)
+
+    def test_bright_blend(self, any_lut_rayleigh):
+        """Test that the correction fades out between 20 and 100 % in the red band."""
+        res = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, surface_height=self.HEIGHT,
+                                                         redband=CORR_RED)
+        np.testing.assert_allclose(res, self._expected(any_lut_rayleigh, CORR_RED)[0], rtol=1e-12)
+        full = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, surface_height=self.HEIGHT)
+        # red is 5 and 20 %: the full correction, red is 100 and 120 %: no correction
+        np.testing.assert_allclose(res[0, :2], full[0, :2], rtol=1e-13)
+        np.testing.assert_allclose(res[1, 1:], CORR_REFL[1, 1:], rtol=1e-13)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_dask_is_lazy_and_like_numpy(self, any_lut_rayleigh, dtype):
+        """Test that dask input stays lazy and gives the same as numpy input in the same dtype."""
+        kwargs = dict(surface_height=self.HEIGHT.astype(dtype), redband=CORR_RED.astype(dtype), return_path=True)
+        expected = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(dtype), 0.5, **kwargs)
+        with unittest.mock.patch.object(any_lut_rayleigh, "_correct_reflectance",
+                                        wraps=any_lut_rayleigh._correct_reflectance) as correct:
+            results = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(dtype, use_dask=True), 0.5, **kwargs)
+            correct.assert_not_called()
+        for res, exp in zip(results, expected, strict=True):
+            assert isinstance(res, da.Array)
+            assert res.chunks == ((1, 1), (2, 1))
+            assert res.dtype == dtype
+            assert exp.dtype == dtype
+            np.testing.assert_array_equal(res.compute(), exp)
