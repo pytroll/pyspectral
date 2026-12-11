@@ -102,6 +102,10 @@ LUT_FILES_CONFIG_OPTION = "rayleigh_lut_files"
 #: Sun zenith angle in degrees above which :meth:`Rayleigh.get_reflectance` freezes the path of an angle-axis LUT
 DEFAULT_MAX_SUN_ZENITH = 88.0
 
+#: Ozone column in atm-cm (1000 Dobson units) assumed for the atmosphere of a LUT that has no ``ozone_column``
+#: attribute. The spectral shape of the path of the expanded rayleigh_only LUT fits 375 to 385 Dobson units.
+DEFAULT_LUT_OZONE_COLUMN = 0.380
+
 #: Air masses that :meth:`Rayleigh.get_corrected_reflectance` can compute, as functions of cos(zenith angle)
 AIRMASS_FUNCTIONS = {
     "li_shibata": atm_transmittance.li_shibata_airmass,
@@ -203,6 +207,7 @@ class Rayleigh(RayleighConfigBaseClass):
 
         super(Rayleigh, self).__init__(aerosol_type, atm_type)
         self._band_properties = {}
+        self._lut_ozone_column = None
         self.sensor = normalize_sensor(platform_name, sensor)
         self.platform_name = platform_name
 
@@ -416,6 +421,22 @@ class Rayleigh(RayleighConfigBaseClass):
             res = res.compute()
         return res
 
+    @property
+    def lut_ozone_column(self):
+        """Get the ozone column of the atmosphere that the LUT was computed for, in atm-cm.
+
+        It is read from the ``ozone_column`` attribute of the LUT file, which
+        is in Dobson units. :data:`DEFAULT_LUT_OZONE_COLUMN` is used for
+        files without it.
+
+        """
+        if self._lut_ozone_column is None:
+            with h5py.File(self.reflectance_lut_filename, "r") as h5f:
+                ozone_column = h5f.attrs.get("ozone_column")
+            self._lut_ozone_column = (DEFAULT_LUT_OZONE_COLUMN if ozone_column is None
+                                      else float(np.squeeze(ozone_column)) / 1000)
+        return self._lut_ozone_column
+
     def get_rayleigh_optical_depth(self, band_name_or_wavelength):
         """Get the Rayleigh optical depth of the atmosphere at sea level for a band.
 
@@ -457,7 +478,7 @@ class Rayleigh(RayleighConfigBaseClass):
 
     def get_corrected_reflectance(self, refl, sun_zenith, sat_zenith, azidiff, band_name_or_wavelength, *,
                                   sun_airmass=None, sat_airmass=None, airmass="li_shibata", surface_height=None,
-                                  transmittance=True, ozone_correction=True, elevation=True, spherical_albedo=True,
+                                  ozone=0.300, lut_ozone=None, transmittance=True, ozone_correction=True, elevation=True, spherical_albedo=True,
                                   redband=None, return_path=False):
         """Correct top of atmosphere reflectances for the atmosphere.
 
@@ -489,11 +510,14 @@ class Rayleigh(RayleighConfigBaseClass):
         """
         if airmass not in AIRMASS_FUNCTIONS:
             raise ValueError(f"Unknown air mass '{airmass}', must be one of {sorted(AIRMASS_FUNCTIONS)}")
-        if ozone_correction:
-            raise NotImplementedError("The ozone correction is not implemented")
+        absorption = self.get_ozone_absorption_coefficient(band_name_or_wavelength) if ozone_correction else 0.
+        if absorption == 0:
+            ozone = lut_ozone = 0.
+        elif lut_ozone is None:
+            lut_ozone = self.lut_ozone_column
 
         arrays = _as_one_array_type(refl=refl, sun_zenith=sun_zenith, sat_zenith=sat_zenith, azidiff=azidiff,
-                                    sun_airmass=sun_airmass, sat_airmass=sat_airmass, redband=redband,
+                                    sun_airmass=sun_airmass, sat_airmass=sat_airmass, redband=redband, ozone=ozone,
                                     surface_height=surface_height if elevation else None)
         refl = arrays["refl"]
         angles = (arrays["sun_zenith"], arrays["sat_zenith"], arrays["azidiff"])
@@ -507,9 +531,9 @@ class Rayleigh(RayleighConfigBaseClass):
             path_is_normalised = False
 
         geometry = (arrays["sun_zenith"], arrays["sat_zenith"], arrays["sun_airmass"], arrays["sat_airmass"],
-                    arrays["surface_height"])
-        settings = {"airmass": airmass, "max_zenith": self.max_sun_zenith}
-        path = _call_on_blocks(self._normalise_and_scale_path, path, *geometry,
+                    arrays["surface_height"], arrays["ozone"])
+        settings = {"airmass": airmass, "max_zenith": self.max_sun_zenith, "absorption": absorption}
+        path = _call_on_blocks(self._normalise_and_scale_path, path, *geometry, lut_ozone=lut_ozone,
                                path_is_normalised=path_is_normalised, out_dtype=refl.dtype, **settings)
         optical_depth = self.get_rayleigh_optical_depth(band_name_or_wavelength)
         res = _call_on_blocks(self._correct_reflectance, refl, path, *geometry, arrays["redband"],
@@ -518,26 +542,39 @@ class Rayleigh(RayleighConfigBaseClass):
         return (res, path) if return_path else res
 
     @staticmethod
-    def _normalise_and_scale_path(path, sun_zenith, sat_zenith, sun_airmass, sat_airmass, surface_height,
-                                  airmass, max_zenith, path_is_normalised, out_dtype):
-        """Get the path as it is in the observations of one block of data: for their air mass and surface height."""
+    def _normalise_and_scale_path(path, sun_zenith, sat_zenith, sun_airmass, sat_airmass, surface_height, ozone,
+                                  airmass, max_zenith, absorption, lut_ozone, path_is_normalised, out_dtype):
+        """Get the path as it is in the observations of one block of data.
+
+        That is for their air mass normalisation, surface height and ozone column.
+
+        """
+        sun_airmass = _get_airmass(sun_zenith, sun_airmass, airmass, max_zenith)
         if not path_is_normalised:
-            path = path * _get_airmass(sun_zenith, sun_airmass, airmass, max_zenith)
+            path = path * sun_airmass
         if surface_height is not None:
             path = path * atm_transmittance.pressure_ratio(surface_height)
+        if absorption:
+            two_way_airmass = sun_airmass + _get_airmass(sat_zenith, sat_airmass, airmass, max_zenith)
+            # the path of the LUT has the absorption by the ozone of the LUT's atmosphere in it
+            path = path / atm_transmittance.gas_transmittance(absorption, lut_ozone - ozone, two_way_airmass)
         return path.astype(out_dtype, copy=False)
 
     @staticmethod
-    def _correct_reflectance(refl, path, sun_zenith, sat_zenith, sun_airmass, sat_airmass, surface_height, redband,
-                             airmass, max_zenith, optical_depth, transmittance, spherical_albedo):
+    def _correct_reflectance(refl, path, sun_zenith, sat_zenith, sun_airmass, sat_airmass, surface_height, ozone,
+                             redband, airmass, max_zenith, absorption, optical_depth, transmittance,
+                             spherical_albedo):
         """Correct the reflectances of one block of data."""
+        sun_airmass = _get_airmass(sun_zenith, sun_airmass, airmass, max_zenith)
+        sat_airmass = _get_airmass(sat_zenith, sat_airmass, airmass, max_zenith)
         surface = refl - path
+        if absorption:
+            surface = surface / atm_transmittance.gas_transmittance(absorption, ozone, sun_airmass + sat_airmass)
         if transmittance or spherical_albedo:
             optical_depth = optical_depth * atm_transmittance.pressure_ratio(surface_height)
         if transmittance:
-            for zenith, given_airmass in ((sun_zenith, sun_airmass), (sat_zenith, sat_airmass)):
-                mu = 1 / _get_airmass(zenith, given_airmass, airmass, max_zenith)
-                surface = surface / atm_transmittance.rayleigh_transmittance(optical_depth, mu)
+            surface = surface / (atm_transmittance.rayleigh_transmittance(optical_depth, 1 / sun_airmass)
+                                 * atm_transmittance.rayleigh_transmittance(optical_depth, 1 / sat_airmass))
         if spherical_albedo:
             surface = surface / (1 + surface / 100 * atm_transmittance.spherical_albedo(optical_depth))
         if redband is not None:
