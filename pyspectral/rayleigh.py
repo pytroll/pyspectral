@@ -478,8 +478,8 @@ class Rayleigh(RayleighConfigBaseClass):
 
     def get_corrected_reflectance(self, refl, sun_zenith, sat_zenith, azidiff, band_name_or_wavelength, *,
                                   sun_airmass=None, sat_airmass=None, airmass="li_shibata", surface_height=None,
-                                  ozone=0.300, lut_ozone=None, transmittance=True, ozone_correction=True, elevation=True, spherical_albedo=True,
-                                  redband=None, return_path=False):
+                                  ozone=0.300, lut_ozone=None, transmittance=True, ozone_correction=True,
+                                  elevation=True, spherical_albedo=True, redband=None, return_path=False):
         """Correct top of atmosphere reflectances for the atmosphere.
 
         Args:
