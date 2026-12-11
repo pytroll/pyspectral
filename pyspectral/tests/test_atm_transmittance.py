@@ -177,3 +177,73 @@ class TestPressureRatio:
     def test_dtype_is_preserved(self):
         """Test that single precision input gives single precision output."""
         assert atm.pressure_ratio(np.array([0., 100.], dtype=np.float32)).dtype == np.float32
+
+
+class TestOzone:
+    """Test the absorption by ozone in the Chappuis band."""
+
+    def test_coefficient_is_largest_in_the_chappuis_band(self):
+        """Test that the absorption peaks between 550 and 620 nm."""
+        wavelength = np.linspace(0.4, 0.9, 501)
+        coeff = atm.ozone_absorption_coefficient(wavelength)
+        assert 0.55 <= wavelength[np.argmax(coeff)] <= 0.62
+        np.testing.assert_allclose(coeff.max(), 0.137, atol=0.005)
+
+    def test_coefficient_is_near_zero_at_400_nm(self):
+        """Test that there is practically no absorption between the Huggins and the Chappuis bands."""
+        assert 0 <= atm.ozone_absorption_coefficient(0.4) < 0.001
+
+    @pytest.mark.parametrize(("wavelength", "expected"), [
+        # coefficients used by crefl for the MODIS and VIIRS bands at these wavelengths
+        (0.469, 0.0074), (0.488, 0.0178), (0.555, 0.0875), (0.645, 0.0715), (0.672, 0.0434),
+    ])
+    def test_coefficient_is_close_to_crefl(self, wavelength, expected):
+        """Test the magnitude against the band coefficients of crefl, in 1 / atm-cm."""
+        np.testing.assert_allclose(atm.ozone_absorption_coefficient(wavelength), expected, atol=0.006)
+
+    def test_coefficient_is_zero_outside_of_the_table(self):
+        """Test that wavelengths that the table does not cover get no absorption."""
+        np.testing.assert_array_equal(atm.ozone_absorption_coefficient(np.array([0.3, 0.399, 0.901, 1.6])), 0.)
+
+    def test_cross_section_table(self):
+        """Test the table itself: 400 to 900 nm, in cm2 per molecule."""
+        wavelength, cross_section = atm.get_ozone_cross_sections()
+        assert wavelength[0] == 0.4
+        assert wavelength[-1] == 0.9
+        assert (np.diff(wavelength) > 0).all()
+        assert ((cross_section > 0) & (cross_section < 6e-21)).all()
+        np.testing.assert_allclose(atm.ozone_absorption_coefficient(0.6),
+                                   np.interp(0.6, wavelength, cross_section) * 2.6867774e19, rtol=1e-12)
+
+    def test_band_coefficient_of_a_delta_like_response(self):
+        """Test that a very narrow band gives the spectral value."""
+        wavelength = np.array([0.5549, 0.555, 0.5551])
+        res = atm.band_ozone_absorption_coefficient(wavelength, np.array([0., 1., 0.]))
+        np.testing.assert_allclose(res, atm.ozone_absorption_coefficient(0.555), rtol=1e-12)
+
+    def test_band_coefficient_is_a_weighted_average(self):
+        """Test a wide band against the explicit average."""
+        wavelength = np.linspace(0.5, 0.6, 101)
+        response = np.exp(-((wavelength - 0.55) / 0.02) ** 2)
+        solar = np.linspace(2., 1.8, 101)
+        res = atm.band_ozone_absorption_coefficient(wavelength, response, solar)
+        expected = atm.band_average(atm.ozone_absorption_coefficient(wavelength), wavelength, response, solar)
+        assert res == expected
+        assert atm.ozone_absorption_coefficient(0.5) < res < atm.ozone_absorption_coefficient(0.6)
+
+    def test_gas_transmittance_decreases_with_airmass(self):
+        """Test that a longer path through the ozone absorbs more."""
+        res = atm.gas_transmittance(0.0875, 0.3, np.array([2., 3., 5., 10., 30.]))
+        assert (np.diff(res) < 0).all()
+        np.testing.assert_allclose(res[0], np.exp(-0.0875 * 0.3 * 2.), rtol=1e-12)
+
+    def test_gas_transmittance_is_one_without_gas(self):
+        """Test that no ozone or no absorption leaves the signal alone."""
+        assert atm.gas_transmittance(0.0875, 0., 3.) == 1.
+        assert atm.gas_transmittance(0., 0.3, 3.) == 1.
+
+    def test_green_transmittance_at_low_sun(self):
+        """Test the value in the green at 66 degrees sun zenith angle and nadir view: about 0.92."""
+        airmass = atm.li_shibata_airmass(np.cos(np.deg2rad(66.))) + 1
+        np.testing.assert_allclose(atm.gas_transmittance(atm.ozone_absorption_coefficient(0.555), 0.3, airmass),
+                                   0.92, atol=0.015)
