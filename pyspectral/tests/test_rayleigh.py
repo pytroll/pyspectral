@@ -1240,3 +1240,66 @@ class TestCorrectedReflectanceOnlyPath:
         assert isinstance(res, da.Array)
         assert res.chunks == ((1, 1), (2, 1))
         np.testing.assert_array_equal(res.compute(), expected)
+
+
+def _terms(**switched_on):
+    """Get the arguments switching on only the given terms of the full correction."""
+    return {**ONLY_PATH, **switched_on}
+
+
+class TestCorrectedReflectanceElevation:
+    """Test the scaling of the correction with the pressure at the height of the surface."""
+
+    HEIGHT = np.array([[0., 950., 4000.], [8000., np.nan, 100.]])
+
+    def _path(self, rayl, **kwargs):
+        return rayl.get_corrected_reflectance(*_corr_args(), 0.5, return_path=True, **_terms(elevation=True),
+                                              **kwargs)[1]
+
+    def test_path_can_be_returned(self, any_lut_rayleigh):
+        """Test that the path that was subtracted is returned on demand: the air mass normalised one."""
+        airmass = atm.li_shibata_airmass(np.cos(np.deg2rad(CORR_SUN_ZENITH)))
+        expected = any_lut_rayleigh.get_path_reflectance(CORR_SUN_ZENITH, CORR_SAT_ZENITH, CORR_AZIDIFF, 0.5) * airmass
+        res, path = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, return_path=True, **ONLY_PATH)
+        np.testing.assert_allclose(path, expected, rtol=1e-13)
+        np.testing.assert_allclose(res, CORR_REFL - expected, rtol=1e-13)
+
+    def test_path_scales_with_the_pressure_ratio(self, any_lut_rayleigh):
+        """Test that path(h) / path(0) is exp(-h / 8000 m), and that an invalid height is taken as sea level."""
+        at_sea_level = self._path(any_lut_rayleigh)
+        res = self._path(any_lut_rayleigh, surface_height=self.HEIGHT)
+        expected = np.exp(-np.nan_to_num(self.HEIGHT) / 8000.)
+        np.testing.assert_allclose(res / at_sea_level, expected, rtol=1e-13)
+        np.testing.assert_allclose(self._path(any_lut_rayleigh, surface_height=np.zeros((2, 3))), at_sea_level)
+
+    def test_corrected_reflectance_uses_the_scaled_path(self, any_lut_rayleigh):
+        """Test that less is subtracted over high ground."""
+        kwargs = dict(surface_height=self.HEIGHT, return_path=True, **_terms(elevation=True))
+        res, path = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, **kwargs)
+        np.testing.assert_allclose(res, CORR_REFL - path, rtol=1e-13)
+        at_sea_level = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, **_terms(elevation=True))
+        assert (res[0, 1:] > at_sea_level[0, 1:]).all()
+
+    def test_elevation_can_be_switched_off(self, any_lut_rayleigh):
+        """Test that the height is ignored when the term is off."""
+        res = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, surface_height=self.HEIGHT, **ONLY_PATH)
+        expected = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, **ONLY_PATH)
+        np.testing.assert_array_equal(res, expected)
+
+    def test_scalar_height(self, any_lut_rayleigh):
+        """Test that one height can be given for all pixels."""
+        res = self._path(any_lut_rayleigh, surface_height=950.)
+        np.testing.assert_allclose(res / self._path(any_lut_rayleigh), np.exp(-950. / 8000.), rtol=1e-13)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_dask_is_lazy_and_like_numpy(self, any_lut_rayleigh, dtype):
+        """Test that both results stay lazy with dask input, also when the heights are in memory."""
+        kwargs = dict(surface_height=self.HEIGHT.astype(dtype), return_path=True, **_terms(elevation=True))
+        expected = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(dtype), 0.5, **kwargs)
+        results = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(dtype, use_dask=True), 0.5, **kwargs)
+        for res, exp in zip(results, expected, strict=True):
+            assert isinstance(res, da.Array)
+            assert res.chunks == ((1, 1), (2, 1))
+            assert res.dtype == dtype
+            assert exp.dtype == dtype
+            np.testing.assert_array_equal(res.compute(), exp)
