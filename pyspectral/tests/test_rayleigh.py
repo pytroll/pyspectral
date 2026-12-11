@@ -1596,3 +1596,62 @@ class TestCorrectedReflectanceAllTerms:
             assert res.dtype == dtype
             assert exp.dtype == dtype
             np.testing.assert_array_equal(res.compute(), exp)
+
+
+class TestCorrectedReflectanceAgainstCrefl:
+    """Test the correction against known values of crefl, the corrected reflectance algorithm of NASA.
+
+    The reference values are from ``satpy.modifiers._crefl_utils`` (satpy
+    0.60, coefficients of crefl 1.7.1) for the VIIRS bands M05, M04 and M03,
+    at a sun zenith angle of 60 degrees, a satellite zenith angle of 30
+    degrees and a relative azimuth of 120 degrees, at sea level and with 0.3
+    atm-cm of ozone (``UO3_VIIRS`` set to 0.3)::
+
+        coeffs = _VIIRSCoefficients(band, 1000)()
+        sphalb, rhoray, _, _ = _VIIRSAtmosphereVariables(mus, muv, phi, height, *coeffs)()
+        corrected = _run_crefl(refl, mus, muv, phi, height, "viirs", *coeffs)
+
+    crefl has its own Rayleigh path reflectance (``rhoray``), which is free
+    of ozone absorption. To compare the other terms, the LUT is here made to
+    hold that path, and is declared to be for an atmosphere without ozone.
+    What then differs is the Rayleigh optical depth (crefl has that of 6S,
+    which is 3 % higher than Bodhaine's in the green band), the ozone
+    absorption coefficients, and the water vapour absorption that crefl
+    corrects in M05 (0.2 %).
+
+    """
+
+    SUN_ZENITH = 60.
+    SAT_ZENITH = 30.
+    #: band: (central wavelength, TOA reflectance, crefl path reflectance, crefl corrected reflectance), fractions
+    CREFL = {
+        "M05": (0.672, 0.08, 0.020288418491716705, 0.06744319331020121),
+        "M04": (0.555, 0.10, 0.04554133171489483, 0.07244074832216756),
+        "M03": (0.488, 0.13, 0.07499599767042246, 0.07200415852837491),
+    }
+
+    @pytest.mark.parametrize(("band", "tolerance"), [("M05", 0.02), ("M04", 0.05), ("M03", 0.02)])
+    def test_viirs_true_colour_bands(self, tmp_path, band, tolerance):
+        """Test that red and blue are within 2 % and green within 5 % of crefl."""
+        central_wavelength, refl, crefl_path, crefl_corrected = self.CREFL[band]
+        cos_sun_zenith = np.cos(np.deg2rad(self.SUN_ZENITH))
+        # the same un-normalised path at every node of the LUT
+        lut_path = np.full((3, len(SYNTH_SUN_ANGLES), len(SYNTH_AZIMUTHS), len(SYNTH_WIDE_SAT_ANGLES)),
+                           crefl_path * cos_sun_zenith)
+        _write_angle_lut(_lut_path(tmp_path), SYNTH_SUN_ANGLES, SYNTH_WIDE_SAT_ANGLES, lut_path)
+        # VIIRS M bands in the visible are about 20 nm wide
+        wavelength = central_wavelength + np.linspace(-0.015, 0.015, 31)
+        response = np.where(np.abs(wavelength - central_wavelength) <= 0.01, 1., 0.)
+
+        with _rayleigh_with_lut_dir(tmp_path) as rayl, _mocked_band(wavelength, response, band):
+            with patch("pyspectral.rayleigh._get_wavelength_adjusted_lut_rayleigh_reflectance",
+                       return_value=lut_path[0]):
+                res, path = rayl.get_corrected_reflectance(
+                    np.array([100 * refl]), np.array([self.SUN_ZENITH]), np.array([self.SAT_ZENITH]),
+                    np.array([120.]), band, airmass="plane", ozone=0.3, lut_ozone=0., return_path=True)
+
+        t_gas = np.exp(-rayl.get_ozone_absorption_coefficient(band) * 0.3
+                       * (1 / cos_sun_zenith + 1 / np.cos(np.deg2rad(self.SAT_ZENITH))))
+        np.testing.assert_allclose(path, 100 * crefl_path * t_gas, rtol=1e-6)
+        np.testing.assert_allclose(res, 100 * crefl_corrected, rtol=tolerance)
+        assert res < 100 * refl
