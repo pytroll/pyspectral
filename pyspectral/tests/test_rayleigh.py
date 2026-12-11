@@ -1303,3 +1303,145 @@ class TestCorrectedReflectanceElevation:
             assert res.dtype == dtype
             assert exp.dtype == dtype
             np.testing.assert_array_equal(res.compute(), exp)
+
+
+@contextlib.contextmanager
+def _mocked_band(wavelength, response, band_name="green"):
+    """Mock the RSR class used by the Rayleigh class to give one band."""
+    with patch("pyspectral.rayleigh.RelativeSpectralResponse") as rsr_class:
+        rsr_class.return_value.rsr = {band_name: {"det-1": {"wavelength": np.asarray(wavelength),
+                                                            "response": np.asarray(response)}}}
+        yield rsr_class
+
+
+BAND_WAVELENGTH = np.linspace(0.46, 0.54, 81)
+BAND_RESPONSE = np.exp(-((BAND_WAVELENGTH - 0.5) / 0.015) ** 2)
+
+LI_SHIBATA_SUN = atm.li_shibata_airmass(np.cos(np.deg2rad(CORR_SUN_ZENITH)))
+LI_SHIBATA_SAT = atm.li_shibata_airmass(np.cos(np.deg2rad(CORR_SAT_ZENITH)))
+TAU_500 = atm.rayleigh_optical_depth(0.5)
+
+
+def _li_shibata_path(rayl, band=0.5):
+    return rayl.get_path_reflectance(CORR_SUN_ZENITH, CORR_SAT_ZENITH, CORR_AZIDIFF, band) * LI_SHIBATA_SUN
+
+
+class TestBandOpticalProperties:
+    """Test the Rayleigh optical depth and ozone absorption coefficient that the correction uses for a band."""
+
+    def test_wavelength_gives_the_spectral_values(self, any_lut_rayleigh):
+        """Test that a wavelength is taken as it is."""
+        assert any_lut_rayleigh.get_rayleigh_optical_depth(0.5) == atm.rayleigh_optical_depth(0.5)
+        assert any_lut_rayleigh.get_ozone_absorption_coefficient(0.5) == atm.ozone_absorption_coefficient(0.5)
+
+    def test_band_values_are_integrated_over_response_and_solar_irradiance(self, any_lut_rayleigh):
+        """Test that the values of a band are averages over its response, weighted with the solar spectrum."""
+        from pyspectral.solar import SolarIrradianceSpectrum
+        solar = SolarIrradianceSpectrum()
+        irradiance = np.interp(BAND_WAVELENGTH, solar.wavelength, solar.irradiance)
+        with _mocked_band(BAND_WAVELENGTH, BAND_RESPONSE):
+            tau = any_lut_rayleigh.get_rayleigh_optical_depth("green")
+            ozone = any_lut_rayleigh.get_ozone_absorption_coefficient("green")
+        np.testing.assert_allclose(
+            tau, atm.band_rayleigh_optical_depth(BAND_WAVELENGTH, BAND_RESPONSE, irradiance), rtol=1e-12)
+        np.testing.assert_allclose(
+            ozone, atm.band_ozone_absorption_coefficient(BAND_WAVELENGTH, BAND_RESPONSE, irradiance), rtol=1e-12)
+        # not the same as without the solar weight, nor as the value at the centre
+        assert tau != atm.band_rayleigh_optical_depth(BAND_WAVELENGTH, BAND_RESPONSE)
+        np.testing.assert_allclose(tau, atm.rayleigh_optical_depth(0.5), rtol=0.02)
+        assert tau > atm.rayleigh_optical_depth(0.5)
+
+    def test_band_values_are_read_once(self, any_lut_rayleigh):
+        """Test that the spectral response is not read again for every call."""
+        with _mocked_band(BAND_WAVELENGTH, BAND_RESPONSE) as rsr_class:
+            first = any_lut_rayleigh.get_rayleigh_optical_depth("green")
+            any_lut_rayleigh.get_ozone_absorption_coefficient("green")
+            assert any_lut_rayleigh.get_rayleigh_optical_depth("green") == first
+            rsr_class.assert_called_once()
+
+
+class TestCorrectedReflectanceTransmittance:
+    """Test the division by the Rayleigh transmittance and the correction for the spherical albedo."""
+
+    def test_transmittance_on_the_way_down_and_up(self, any_lut_rayleigh):
+        """Test that the surface signal is divided by the transmittances for the sun and the view air masses."""
+        res = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, **_terms(transmittance=True))
+        expected = ((CORR_REFL - _li_shibata_path(any_lut_rayleigh))
+                    / atm.rayleigh_transmittance(TAU_500, 1 / LI_SHIBATA_SUN)
+                    / atm.rayleigh_transmittance(TAU_500, 1 / LI_SHIBATA_SAT))
+        np.testing.assert_allclose(res, expected, rtol=1e-13)
+        assert (res > CORR_REFL - _li_shibata_path(any_lut_rayleigh)).all()
+
+    def test_air_masses_of_the_caller_are_used(self, any_lut_rayleigh):
+        """Test that the sun and view air masses can be given."""
+        sun_airmass = np.full(CORR_REFL.shape, 3.)
+        sat_airmass = np.full(CORR_REFL.shape, 1.5)
+        res, path = any_lut_rayleigh.get_corrected_reflectance(
+            *_corr_args(), 0.5, sun_airmass=sun_airmass, sat_airmass=sat_airmass, return_path=True,
+            **_terms(transmittance=True))
+        expected = ((CORR_REFL - path) / atm.rayleigh_transmittance(TAU_500, 1 / 3.)
+                    / atm.rayleigh_transmittance(TAU_500, 1 / 1.5))
+        np.testing.assert_allclose(res, expected, rtol=1e-13)
+
+    def test_plane_parallel_airmass(self, any_lut_rayleigh):
+        """Test that the plane-parallel air mass uses the cosines, up to the largest sun zenith angle."""
+        sun_zenith = np.array([[0., 30., 60.], [70., 80., 89.5]])
+        refl, _, sat_zenith, azidiff = _corr_args()
+        res, path = any_lut_rayleigh.get_corrected_reflectance(
+            refl, sun_zenith, sat_zenith, azidiff, 0.5, airmass="plane", return_path=True,
+            **_terms(transmittance=True))
+        mus = np.cos(np.deg2rad(np.clip(sun_zenith, 0, 88.)))
+        expected = ((CORR_REFL - path) / atm.rayleigh_transmittance(TAU_500, mus)
+                    / atm.rayleigh_transmittance(TAU_500, np.cos(np.deg2rad(CORR_SAT_ZENITH))))
+        np.testing.assert_allclose(res, expected, rtol=1e-12)
+
+    def test_optical_depth_scales_with_the_pressure_ratio(self, any_lut_rayleigh):
+        """Test that the optical depth above an elevated surface is tau * exp(-h / 8000 m)."""
+        res, path = any_lut_rayleigh.get_corrected_reflectance(
+            *_corr_args(), 0.5, surface_height=4000., return_path=True, **_terms(transmittance=True, elevation=True))
+        tau = TAU_500 * np.exp(-0.5)
+        expected = ((CORR_REFL - path) / atm.rayleigh_transmittance(tau, 1 / LI_SHIBATA_SUN)
+                    / atm.rayleigh_transmittance(tau, 1 / LI_SHIBATA_SAT))
+        np.testing.assert_allclose(res, expected, rtol=1e-13)
+
+    def test_optical_depth_of_a_band(self, any_lut_rayleigh):
+        """Test that the band integrated optical depth is used for a band."""
+        with _mocked_band(BAND_WAVELENGTH, BAND_RESPONSE):
+            tau = any_lut_rayleigh.get_rayleigh_optical_depth("green")
+            res, path = any_lut_rayleigh.get_corrected_reflectance(
+                *_corr_args(), "green", return_path=True, **_terms(transmittance=True))
+        assert (path > 0).all()
+        expected = ((CORR_REFL - path) / atm.rayleigh_transmittance(tau, 1 / LI_SHIBATA_SUN)
+                    / atm.rayleigh_transmittance(tau, 1 / LI_SHIBATA_SAT))
+        np.testing.assert_allclose(res, expected, rtol=1e-13)
+
+    def test_spherical_albedo(self, any_lut_rayleigh):
+        """Test the correction for the light reflected back to the surface by the atmosphere."""
+        surface = (CORR_REFL - _li_shibata_path(any_lut_rayleigh)) / 100
+        res = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, **_terms(spherical_albedo=True))
+        np.testing.assert_allclose(res, 100 * surface / (1 + surface * atm.spherical_albedo(TAU_500)), rtol=1e-13)
+
+    def test_spherical_albedo_follows_the_transmittance(self, any_lut_rayleigh):
+        """Test the order of the two terms, and that the spherical albedo also scales with the pressure."""
+        res, path = any_lut_rayleigh.get_corrected_reflectance(
+            *_corr_args(), 0.5, surface_height=4000., return_path=True,
+            **_terms(transmittance=True, spherical_albedo=True, elevation=True))
+        tau = TAU_500 * np.exp(-0.5)
+        surface = ((CORR_REFL - path) / 100 / atm.rayleigh_transmittance(tau, 1 / LI_SHIBATA_SUN)
+                   / atm.rayleigh_transmittance(tau, 1 / LI_SHIBATA_SAT))
+        np.testing.assert_allclose(res, 100 * surface / (1 + surface * atm.spherical_albedo(tau)), rtol=1e-13)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_dask_is_lazy_and_like_numpy(self, any_lut_rayleigh, dtype):
+        """Test that dask input stays lazy and gives the same as numpy input in the same dtype."""
+        kwargs = dict(surface_height=np.full((2, 3), 500., dtype=dtype), sat_airmass=LI_SHIBATA_SAT.astype(dtype),
+                      **_terms(transmittance=True, spherical_albedo=True, elevation=True))
+        expected = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(dtype), 0.5, **kwargs)
+        res = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(dtype, use_dask=True), 0.5, **kwargs)
+        assert isinstance(res, da.Array)
+        assert res.chunks == ((1, 1), (2, 1))
+        assert res.dtype == dtype
+        assert expected.dtype == dtype
+        np.testing.assert_array_equal(res.compute(), expected)
+        reference = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, **kwargs)
+        np.testing.assert_allclose(expected, reference, rtol=2e-5 if dtype == np.float32 else 1e-13)
