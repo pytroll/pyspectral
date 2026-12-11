@@ -10,6 +10,7 @@ import dask.array as da
 import numpy as np
 import pytest
 
+from pyspectral import atm_transmittance as atm
 from pyspectral import rayleigh
 from pyspectral.tests.data import (
     TEST_RAYLEIGH_AZID_COORD,
@@ -1129,3 +1130,113 @@ class TestSelectedLUTVersion:
             download.assert_called_once_with(aerosol_types=[aerosol_type])
         else:
             download.assert_not_called()
+
+
+#: Arguments switching every term of the full correction off, leaving the subtraction of the path
+ONLY_PATH = {"transmittance": False, "ozone_correction": False, "elevation": False, "spherical_albedo": False}
+
+CORR_SUN_ZENITH = np.array([[0., 30., 60.], [70., 80., 86.]])
+CORR_SAT_ZENITH = np.array([[0., 20., 40.], [60., 65., 70.]])
+CORR_AZIDIFF = np.array([[0., 45., 90.], [135., 180., 20.]])
+CORR_REFL = np.array([[8., 12., 30.], [45., 70., 110.]])
+CORR_RED = np.array([[5., 20., 40.], [60., 100., 120.]])
+
+
+@pytest.fixture(params=["secant", "angle"])
+def any_lut_rayleigh(request, tmp_path):
+    """Get a Rayleigh object using a synthetic LUT, once in the original format and once in the angle format."""
+    if request.param == "secant":
+        sun_secants = np.linspace(1., 24.75, 20)
+        sat_secants = np.linspace(1., 3., 5)
+        _write_secant_lut(_lut_path(tmp_path), sun_secants, sat_secants,
+                          _synthetic_normalised_reflectance(sun_secants, sat_secants))
+    else:
+        _write_angle_lut(_lut_path(tmp_path), SYNTH_SUN_ANGLES, SYNTH_WIDE_SAT_ANGLES,
+                         _synthetic_path_reflectance(SYNTH_SUN_ANGLES, SYNTH_WIDE_SAT_ANGLES))
+    with _rayleigh_with_lut_dir(tmp_path) as rayl:
+        yield rayl
+
+
+def _corr_args(dtype=np.float64, use_dask=False):
+    args = [arr.astype(dtype) for arr in (CORR_REFL, CORR_SUN_ZENITH, CORR_SAT_ZENITH, CORR_AZIDIFF)]
+    if use_dask:
+        args = [da.from_array(arr, chunks=(1, 2)) for arr in args]
+    return args
+
+
+class TestCorrectedReflectanceOnlyPath:
+    """Test that the full correction with every term switched off is the subtraction of the path, as before."""
+
+    @pytest.mark.parametrize("use_dask", [False, True])
+    def test_plane_parallel_airmass_gives_reflectance_minus_get_reflectance(self, any_lut_rayleigh, use_dask):
+        """Test that it is identical to what is done today: the reflectance minus ``get_reflectance``."""
+        args = _corr_args(use_dask=use_dask)
+        expected = CORR_REFL - any_lut_rayleigh.get_reflectance(CORR_SUN_ZENITH, CORR_SAT_ZENITH, CORR_AZIDIFF, 0.5)
+        res = any_lut_rayleigh.get_corrected_reflectance(*args, 0.5, airmass="plane", **ONLY_PATH)
+        np.testing.assert_array_equal(np.asarray(res), expected)
+
+    def test_plane_parallel_airmass_with_redband_is_the_relaxed_subtraction(self, any_lut_rayleigh):
+        """Test that the bright blend is the relaxation of the correction that ``get_reflectance`` does."""
+        path = any_lut_rayleigh.get_reflectance(CORR_SUN_ZENITH, CORR_SAT_ZENITH, CORR_AZIDIFF, 0.5, redband=CORR_RED)
+        res = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, airmass="plane", redband=CORR_RED,
+                                                         **ONLY_PATH)
+        np.testing.assert_allclose(res, CORR_REFL - path, rtol=1e-13)
+        # nothing is corrected where the red band is at 100 % or more
+        np.testing.assert_array_equal(res[1, 1:], CORR_REFL[1, 1:])
+
+    def test_default_airmass_is_li_and_shibata(self, any_lut_rayleigh):
+        """Test that the un-normalised path is multiplied with the air mass of Li and Shibata by default."""
+        airmass = atm.li_shibata_airmass(np.cos(np.deg2rad(CORR_SUN_ZENITH)))
+        path = any_lut_rayleigh.get_path_reflectance(CORR_SUN_ZENITH, CORR_SAT_ZENITH, CORR_AZIDIFF, 0.5)
+        res = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, **ONLY_PATH)
+        np.testing.assert_allclose(res, CORR_REFL - path * airmass, rtol=1e-13)
+        explicit = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, airmass="li_shibata", **ONLY_PATH)
+        np.testing.assert_array_equal(res, explicit)
+
+    def test_sun_airmass_of_the_caller_is_used(self, any_lut_rayleigh):
+        """Test that the path is normalised with the air mass that the observations were normalised with."""
+        airmass = np.full(CORR_REFL.shape, 3.)
+        path = any_lut_rayleigh.get_path_reflectance(CORR_SUN_ZENITH, CORR_SAT_ZENITH, CORR_AZIDIFF, 0.5)
+        for airmass_name in ("li_shibata", "plane"):
+            res = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, sun_airmass=airmass,
+                                                             airmass=airmass_name, **ONLY_PATH)
+            np.testing.assert_allclose(res, CORR_REFL - path * 3., rtol=1e-13)
+
+    def test_unknown_airmass_is_refused(self, any_lut_rayleigh):
+        """Test the error for an air mass that does not exist."""
+        with pytest.raises(ValueError, match="kasten"):
+            any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 0.5, airmass="kasten", **ONLY_PATH)
+
+    def test_wavelength_outside_of_the_lut_is_not_changed(self, any_lut_rayleigh):
+        """Test that nothing is subtracted for a band that the LUT does not cover."""
+        res = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(), 1.2, **ONLY_PATH)
+        np.testing.assert_array_equal(res, CORR_REFL)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("airmass", ["li_shibata", "plane"])
+    def test_dask_is_lazy_and_like_numpy(self, any_lut_rayleigh, dtype, airmass):
+        """Test that dask input stays lazy with its chunks, and gives the same as numpy input in the same dtype."""
+        kwargs = dict(airmass=airmass, redband=CORR_RED.astype(dtype), **ONLY_PATH)
+        expected = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(dtype), 0.5, **kwargs)
+        assert isinstance(expected, np.ndarray)
+        assert expected.dtype == dtype
+
+        kwargs["redband"] = da.from_array(kwargs["redband"], chunks=(1, 2))
+        with unittest.mock.patch.object(any_lut_rayleigh, "_interp_path_reflectance_by_angles",
+                                        wraps=any_lut_rayleigh._interp_path_reflectance_by_angles) as interp:
+            res = any_lut_rayleigh.get_corrected_reflectance(*_corr_args(dtype, use_dask=True), 0.5, **kwargs)
+            interp.assert_not_called()
+
+        assert isinstance(res, da.Array)
+        assert res.chunks == ((1, 1), (2, 1))
+        assert res.dtype == dtype
+        np.testing.assert_array_equal(res.compute(), expected)
+
+    def test_numpy_and_dask_inputs_can_be_mixed(self, any_lut_rayleigh):
+        """Test that a lazy reflectance can be corrected with angles in memory."""
+        refl, *angles = _corr_args()
+        expected = any_lut_rayleigh.get_corrected_reflectance(refl, *angles, 0.5, **ONLY_PATH)
+        res = any_lut_rayleigh.get_corrected_reflectance(da.from_array(refl, chunks=(1, 2)), *angles, 0.5, **ONLY_PATH)
+        assert isinstance(res, da.Array)
+        assert res.chunks == ((1, 1), (2, 1))
+        np.testing.assert_array_equal(res.compute(), expected)
