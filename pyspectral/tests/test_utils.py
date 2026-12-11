@@ -486,6 +486,123 @@ def test_get_rayleigh_lut_url_mirror(monkeypatch, aerosol_type, exp_name):
     assert utils.get_rayleigh_lut_url(aerosol_type) == exp_url
 
 
+ANGLE_LUT_VERSIONS = {"rayleigh_only": "v2.0.0"}
+
+
+def test_get_atm_correction_lut_version_default(tmp_path):
+    """Test that the LUT versions are the ones of the version table unless configured otherwise."""
+    with _fake_get_config(tmp_path):
+        for aerosol_type in utils.AEROSOL_TYPES:
+            assert utils.get_atm_correction_lut_version(aerosol_type) == utils.ATM_CORRECTION_LUT_VERSION[aerosol_type]
+    assert utils.ATM_CORRECTION_LUT_VERSION["rayleigh_only"]["version"] == "v1.0.1"
+
+
+def test_get_atm_correction_lut_version_configured(tmp_path):
+    """Test selecting the angle-axis LUT for one aerosol type, leaving the others alone."""
+    with _fake_get_config(tmp_path, rayleigh_lut_versions=ANGLE_LUT_VERSIONS):
+        assert utils.get_atm_correction_lut_version("rayleigh_only") == {
+            "version": "v2.0.0", "filename": "PYSPECTRAL_ATM_CORR_LUT_RO"}
+        for aerosol_type in utils.AEROSOL_TYPES:
+            if aerosol_type != "rayleigh_only":
+                version = utils.get_atm_correction_lut_version(aerosol_type)
+                assert version == utils.ATM_CORRECTION_LUT_VERSION[aerosol_type]
+
+
+@pytest.mark.parametrize("lut_versions", [{"rayleigh_only": "v3.0.0"}, {"desert_aerosol": "v2.0.0"}])
+def test_get_atm_correction_lut_version_unknown(tmp_path, lut_versions):
+    """Test that a version that does not exist for an aerosol type is refused."""
+    aerosol_type = list(lut_versions)[0]
+    with _fake_get_config(tmp_path, rayleigh_lut_versions=lut_versions):
+        with pytest.raises(ValueError, match=f"{lut_versions[aerosol_type]}.*{aerosol_type}"):
+            utils.get_atm_correction_lut_version(aerosol_type)
+
+
+def test_get_atm_correction_lut_version_default_can_be_configured_explicitly(tmp_path):
+    """Test that naming the default version in the configuration is accepted."""
+    with _fake_get_config(tmp_path, rayleigh_lut_versions={"rayleigh_only": "v1.0.1"}):
+        version = utils.get_atm_correction_lut_version("rayleigh_only")
+    assert version == utils.ATM_CORRECTION_LUT_VERSION["rayleigh_only"]
+
+
+def test_get_rayleigh_lut_url_of_unpublished_version(tmp_path, monkeypatch):
+    """Test that selecting the unpublished angle-axis LUT fails clearly, and only for its aerosol type."""
+    monkeypatch.delenv(utils.BASE_URL_ENV_VAR, raising=False)
+    with _fake_get_config(tmp_path, rayleigh_lut_versions=ANGLE_LUT_VERSIONS):
+        with pytest.raises(ValueError, match="rayleigh_only.*v2.0.0.*not published.*rayleigh_lut_urls"):
+            utils.get_rayleigh_lut_url("rayleigh_only")
+        for aerosol_type in utils.AEROSOL_TYPES:
+            if aerosol_type != "rayleigh_only":
+                assert utils.get_rayleigh_lut_url(aerosol_type) == utils.HTTPS_RAYLEIGH_LUTS[aerosol_type]
+
+
+def test_get_rayleigh_lut_url_configured(tmp_path, monkeypatch):
+    """Test configuring where to download the LUT of one aerosol type from."""
+    monkeypatch.delenv(utils.BASE_URL_ENV_VAR, raising=False)
+    url = "https://www.example.com/somewhere/angle_luts.tgz"
+    with _fake_get_config(tmp_path, rayleigh_lut_versions=ANGLE_LUT_VERSIONS, rayleigh_lut_urls={"rayleigh_only": url}):
+        assert utils.get_rayleigh_lut_url("rayleigh_only") == url
+        assert utils.get_rayleigh_lut_url("desert_aerosol") == utils.HTTPS_RAYLEIGH_LUTS["desert_aerosol"]
+
+
+def test_get_rayleigh_lut_url_mirror_uses_configured_version(tmp_path, monkeypatch):
+    """Test that a mirror is asked for the selected LUT version."""
+    monkeypatch.setenv(utils.BASE_URL_ENV_VAR, MIRROR_BASE_URL)
+    with _fake_get_config(tmp_path, rayleigh_lut_versions=ANGLE_LUT_VERSIONS):
+        exp_url = f"{MIRROR_BASE_URL}/luts/v2.0.0/pyspectral_atm_correction_luts_no_aerosol.tgz"
+        assert utils.get_rayleigh_lut_url("rayleigh_only") == exp_url
+        exp_url = f"{MIRROR_BASE_URL}/luts/v1.0.1/pyspectral_atm_correction_luts_desert_aerosol.tgz"
+        assert utils.get_rayleigh_lut_url("desert_aerosol") == exp_url
+
+
+@pytest.mark.allow_downloads(use=True)
+def test_download_luts_skips_unpublished_version(tmp_path, monkeypatch, caplog):
+    """Test that the other aerosol types are downloaded when the angle-axis LUT has no URL yet."""
+    monkeypatch.delenv(utils.BASE_URL_ENV_VAR, raising=False)
+    aerosol_types = ["desert_aerosol", "rayleigh_only", "urban_aerosol"]
+    tar_data = _create_fake_lut_tarball_bytes(aerosol_types=["desert_aerosol", "urban_aerosol"])
+    with responses.RequestsMock() as rsps:
+        rsps.add("GET", re.compile(re.escape(utils.LUT_URL_PREFIX) + r"_.+\.tgz"), body=tar_data, status=200,
+                 content_type="application/octet-stream", headers={"Content-Length": str(len(tar_data))})
+        with _fake_get_config(tmp_path, rayleigh_lut_versions=ANGLE_LUT_VERSIONS), caplog.at_level(logging.ERROR):
+            utils.download_luts(aerosol_types=aerosol_types)
+        requested = [call.request.url for call in rsps.calls]
+    assert requested == [utils.HTTPS_RAYLEIGH_LUTS["desert_aerosol"], utils.HTTPS_RAYLEIGH_LUTS["urban_aerosol"]]
+    _check_expected_aerosol_files(["desert_aerosol", "urban_aerosol"], tmp_path)
+    assert "not published" in caplog.text
+
+
+@pytest.mark.allow_downloads(use=True)
+def test_download_luts_of_configured_version_and_url(tmp_path, monkeypatch):
+    """Test downloading the angle-axis LUT from a configured URL."""
+    monkeypatch.delenv(utils.BASE_URL_ENV_VAR, raising=False)
+    url = "https://www.example.com/somewhere/angle_luts.tgz"
+    file_obj = BytesIO()
+    with tarfile.open(mode="w:gz", fileobj=file_obj) as lut_tar:
+        info = tarfile.TarInfo("PYSPECTRAL_ATM_CORR_LUT_RO")
+        info.size = 6
+        lut_tar.addfile(info, BytesIO(b"v2.0.0"))
+    tar_data = file_obj.getvalue()
+    with responses.RequestsMock() as rsps:
+        rsps.add("GET", url, body=tar_data, status=200, content_type="application/octet-stream",
+                 headers={"Content-Length": str(len(tar_data))})
+        with _fake_get_config(tmp_path, rayleigh_lut_versions=ANGLE_LUT_VERSIONS,
+                              rayleigh_lut_urls={"rayleigh_only": url}):
+            utils.download_luts(aerosol_types=["rayleigh_only"])
+    assert (tmp_path / "rayleigh_only" / "PYSPECTRAL_ATM_CORR_LUT_RO").read_text() == "v2.0.0"
+
+
+def test_mirror_data_uses_configured_version(tmp_path, monkeypatch):
+    """Test that a mirror is laid out for the selected LUT version, fetched from the configured URL."""
+    monkeypatch.delenv(utils.BASE_URL_ENV_VAR, raising=False)
+    url = "https://www.example.com/somewhere/angle_luts.tgz"
+    with _fake_get_config(tmp_path, rayleigh_lut_versions=ANGLE_LUT_VERSIONS, rayleigh_lut_urls={"rayleigh_only": url}):
+        urls_and_paths = utils._mirror_urls_and_paths(["rayleigh_only", "desert_aerosol"], False, True, None)
+    assert urls_and_paths == [
+        (url, "luts/v2.0.0/pyspectral_atm_correction_luts_no_aerosol.tgz"),
+        (utils.HTTPS_RAYLEIGH_LUTS["desert_aerosol"], "luts/v1.0.1/pyspectral_atm_correction_luts_desert_aerosol.tgz"),
+    ]
+
+
 def test_download_rsr_logs_the_url(tmp_path, monkeypatch, caplog):
     """Test that the URL the RSR are downloaded from is logged at info level."""
     monkeypatch.setenv(utils.BASE_URL_ENV_VAR, MIRROR_BASE_URL)

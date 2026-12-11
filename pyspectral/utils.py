@@ -124,6 +124,23 @@ ATM_CORRECTION_LUT_VERSION["urban_aerosol"] = {"version": "v1.0.1",
 ATM_CORRECTION_LUT_VERSION["rayleigh_only"] = {"version": "v1.0.1",
                                                "filename": "PYSPECTRAL_ATM_CORR_LUT_RO"}
 
+#: LUT versions that are not the default, but can be selected for an aerosol type with the
+#: ``rayleigh_lut_versions`` configuration option: ``{aerosol type: {version: download URL}}``.
+#:
+#: v2.0.0 of the ``rayleigh_only`` LUTs is in the angle format (zenith angle axes reaching beyond
+#: the terminator, un-normalised path reflectance, see :func:`pyspectral.rayleigh.convert_lut_to_angle_format`).
+#:
+#: PLACEHOLDER: these LUTs are not published yet, hence the ``None``. Once the tarball is uploaded,
+#: put its URL here, or make the version the default one in :data:`ATM_CORRECTION_LUT_VERSION`. Until then
+#: a URL can be given with the ``rayleigh_lut_urls`` configuration option, or the file with ``rayleigh_lut_files``.
+OPTIONAL_ATM_CORRECTION_LUT_VERSIONS: dict[str, dict[str, str | None]] = {
+    "rayleigh_only": {"v2.0.0": None},
+}
+#: Configuration option selecting the LUT version of aerosol types: ``{aerosol type: version}``
+LUT_VERSIONS_CONFIG_OPTION = "rayleigh_lut_versions"
+#: Configuration option with the URL to download the LUT tarball of aerosol types from: ``{aerosol type: URL}``
+LUT_URLS_CONFIG_OPTION = "rayleigh_lut_urls"
+
 #: Aerosol types available as downloadable LUTs for rayleigh correction
 AEROSOL_TYPES = ["antarctic_aerosol", "continental_average_aerosol",
                  "continental_clean_aerosol", "continental_polluted_aerosol",
@@ -193,8 +210,38 @@ def get_rsr_url(base_url: str | None = None) -> str:
     return base_url.rstrip("/") + "/" + RSR_MIRROR_PATH.format(version=RSR_DATA_VERSION)
 
 
+def get_atm_correction_lut_version(aerosol_type: str) -> dict[str, str]:
+    """Get the version of the atmospheric correction LUTs to use for one aerosol type.
+
+    This is the default version from :data:`ATM_CORRECTION_LUT_VERSION`,
+    unless the ``rayleigh_lut_versions`` option in the pyspectral configuration
+    file selects one of the :data:`OPTIONAL_ATM_CORRECTION_LUT_VERSIONS` for
+    the aerosol type, for example::
+
+        rayleigh_lut_versions:
+          rayleigh_only: v2.0.0
+
+    Returns:
+        A dictionary with the ``version`` and the ``filename`` of the file
+        that holds the version next to the LUTs.
+
+    """
+    default = ATM_CORRECTION_LUT_VERSION[aerosol_type]
+    version = (get_config().get(LUT_VERSIONS_CONFIG_OPTION) or {}).get(aerosol_type, default["version"])
+    if version == default["version"]:
+        return default
+    if version not in OPTIONAL_ATM_CORRECTION_LUT_VERSIONS.get(aerosol_type, {}):
+        raise ValueError(f"There is no version {version} of the atmospheric correction LUTs for {aerosol_type}")
+    return {"version": version, "filename": default["filename"]}
+
+
 def get_rayleigh_lut_url(aerosol_type: str, base_url: str | None = None) -> str:
     """Get the URL to download the atmospheric correction LUTs of one aerosol type from.
+
+    The URL is for the LUT version that :func:`get_atm_correction_lut_version` gives.
+    A URL given for the aerosol type with the ``rayleigh_lut_urls`` option in
+    the pyspectral configuration file has priority over a mirror and over the
+    upstream location.
 
     Args:
         aerosol_type: Aerosol type to get the URL for. See :data:`AEROSOL_TYPES`
@@ -203,13 +250,34 @@ def get_rayleigh_lut_url(aerosol_type: str, base_url: str | None = None) -> str:
             to the mirror configured via :func:`get_base_url`, and to the
             upstream location on Zenodo if no mirror is configured.
 
+    Raises:
+        ValueError: If the selected LUT version has not been published and no
+            URL or mirror is configured for it.
+
     """
+    configured_url = (get_config().get(LUT_URLS_CONFIG_OPTION) or {}).get(aerosol_type)
+    if configured_url and base_url is None:
+        return configured_url
     base_url = base_url if base_url is not None else get_base_url()
     if base_url is None:
-        return HTTPS_RAYLEIGH_LUTS[aerosol_type]
-    version = ATM_CORRECTION_LUT_VERSION[aerosol_type]["version"]
+        return _get_upstream_rayleigh_lut_url(aerosol_type)
+    version = get_atm_correction_lut_version(aerosol_type)["version"]
     lut_path = LUT_MIRROR_PATH.format(version=version, name=_aerosol_type_to_lut_name(aerosol_type))
     return base_url.rstrip("/") + "/" + lut_path
+
+
+def _get_upstream_rayleigh_lut_url(aerosol_type: str) -> str:
+    """Get the URL where the selected version of the LUTs of one aerosol type is published."""
+    version = get_atm_correction_lut_version(aerosol_type)["version"]
+    if version == ATM_CORRECTION_LUT_VERSION[aerosol_type]["version"]:
+        return HTTPS_RAYLEIGH_LUTS[aerosol_type]
+    url = OPTIONAL_ATM_CORRECTION_LUT_VERSIONS[aerosol_type][version]
+    if url is None:
+        raise ValueError(
+            f"The atmospheric correction LUTs for {aerosol_type} in version {version} are not published yet. "
+            f"Give the URL of the tarball with the '{LUT_URLS_CONFIG_OPTION}' configuration option, serve it from "
+            "a mirror, or give the LUT file with the 'rayleigh_lut_files' configuration option.")
+    return url
 
 
 def get_rayleigh_lut_dir(aerosol_type: str) -> Path:
@@ -471,7 +539,11 @@ def download_luts(aerosol_types=None, dry_run=False, aerosol_type=None):
     aerosol_types = _get_aerosol_types(aerosol_types, aerosol_type)
     for subname in aerosol_types:
         LOG.debug("Aerosol type: %s", subname)
-        lut_tarball_url = get_rayleigh_lut_url(subname)
+        try:
+            lut_tarball_url = get_rayleigh_lut_url(subname)
+        except ValueError as err:
+            LOG.error("Can't download the LUTs for %s: %s", subname, err)
+            continue
         LOG.info("Atmospheric LUT URL = %s", lut_tarball_url)
 
         subdir_path = get_rayleigh_lut_dir(subname)
@@ -582,14 +654,20 @@ def _mirror_urls_and_paths(
         for aerosol_type in (AEROSOL_TYPES if aerosol_types is None else aerosol_types):
             if aerosol_type not in ATM_CORRECTION_LUT_VERSION:
                 raise ValueError(f"Unknown aerosol type: {aerosol_type}")
-            url = (HTTPS_RAYLEIGH_LUTS[aerosol_type] if source_base_url is None
+            url = (_get_configured_or_upstream_rayleigh_lut_url(aerosol_type) if source_base_url is None
                    else get_rayleigh_lut_url(aerosol_type, source_base_url))
             relative_path = LUT_MIRROR_PATH.format(
-                version=ATM_CORRECTION_LUT_VERSION[aerosol_type]["version"],
+                version=get_atm_correction_lut_version(aerosol_type)["version"],
                 name=_aerosol_type_to_lut_name(aerosol_type),
             )
             urls_and_paths.append((url, relative_path))
     return urls_and_paths
+
+
+def _get_configured_or_upstream_rayleigh_lut_url(aerosol_type: str) -> str:
+    """Get the URL to download the LUTs of one aerosol type from, ignoring any mirror."""
+    configured_url = (get_config().get(LUT_URLS_CONFIG_OPTION) or {}).get(aerosol_type)
+    return configured_url or _get_upstream_rayleigh_lut_url(aerosol_type)
 
 
 def _download_tarball_to(url: str, local_pathname: Path) -> None:

@@ -346,6 +346,9 @@ def mock_rayleigh(
         lut_data: Dictionary of numpy arrays to store to the HDF5 LUT file.
             Keys must include "azimuth_difference", "reflectance",
             "satellite_zenith_secant", "sun_zenith_secant", and "wavelengths".
+            To create a LUT in the angle format, give "satellite_zenith_angle"
+            and "sun_zenith_angle" (degrees) instead of the secants, and the
+            path reflectance without air mass normalisation as "reflectance".
         aerosol_types: List of aerosol types to create files for. Defaults to
             all supported types.
         atmospheres: Atmospheres to create LUTs for. Defaults to all supported
@@ -413,6 +416,9 @@ def mock_rayleigh_luts(
         lut_data: Dictionary of numpy arrays to store to the HDF5 LUT file.
             Keys must include "azimuth_difference", "reflectance",
             "satellite_zenith_secant", "sun_zenith_secant", and "wavelengths".
+            To create a LUT in the angle format, give "satellite_zenith_angle"
+            and "sun_zenith_angle" (degrees) instead of the secants, and the
+            path reflectance without air mass normalisation as "reflectance".
         aerosol_types: List of aerosol types to create files for. Defaults to
             all supported types.
         atmospheres: Atmospheres to create LUTs for. Defaults to all supported
@@ -535,6 +541,10 @@ def _create_fake_rayleigh_file(
         lut_data = _default_rayleigh_lut_data()
 
     dtype = np.float64
+    if "sun_zenith_angle" in lut_data:
+        _create_fake_angle_format_rayleigh_file(rayl_path, atmo_name, lut_data, dtype)
+        return
+
     with h5py.File(rayl_path, "w") as h:
         h.info = "Fake pyspectral rayleigh LUT file"
         h.create_dataset(
@@ -556,6 +566,21 @@ def _create_fake_rayleigh_file(
             "sun_zenith_secant", data=lut_data["sun_zenith_secant"].astype(dtype)
         )
         h.create_dataset("wavelengths", data=lut_data["wavelengths"].astype(dtype))
+
+
+def _create_fake_angle_format_rayleigh_file(
+    rayl_path: Path, atmo_name: str, lut_data: dict, dtype: type
+) -> None:
+    import h5py
+
+    with h5py.File(rayl_path, "w") as h:
+        h.attrs["format_version"] = "2.0"
+        h.attrs["path_normalization"] = "none"
+        h.attrs["description"] = "Fake pyspectral rayleigh LUT file"
+        for name in ("wavelengths", "sun_zenith_angle", "azimuth_difference", "satellite_zenith_angle"):
+            h.create_dataset(name, data=lut_data[name].astype(dtype))
+        refl_var = h.create_dataset("reflectance", data=lut_data["reflectance"].astype(dtype))
+        refl_var.attrs["atmosphere"] = atmo_name
 
 
 def _default_rayleigh_lut_data() -> dict:

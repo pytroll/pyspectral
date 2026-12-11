@@ -443,3 +443,689 @@ def test_check_and_download(tmp_path, version, exp_download):
             download.assert_called()
         else:
             download.assert_not_called()
+
+
+# Synthetic LUTs, small enough to write to a temporary directory in every test.
+
+SYNTH_WAVELENGTHS = np.array([400., 500., 600.])
+SYNTH_AZIMUTHS = np.array([0., 60., 120., 180.])
+
+
+def _synthetic_normalised_reflectance(sun_secants, sat_secants):
+    """Make a smooth 1/cos-normalised reflectance (fraction) on a secant grid."""
+    wvl = SYNTH_WAVELENGTHS[:, None, None, None]
+    sun = np.asarray(sun_secants)[None, :, None, None]
+    azi = SYNTH_AZIMUTHS[None, None, :, None]
+    sat = np.asarray(sat_secants)[None, None, None, :]
+    return (400. / wvl) ** 4 * (0.05 + 0.01 * np.log(sun) + 0.0001 * azi + 0.02 * sat)
+
+
+def _write_secant_lut(path, sun_secants, sat_secants, reflectance, dtype=np.float64):
+    """Write a LUT in the original format: secant axes and a 1/cos-normalised reflectance."""
+    import h5py
+
+    with h5py.File(path, "w") as h5f:
+        h5f["wavelengths"] = SYNTH_WAVELENGTHS.astype(dtype)
+        h5f["sun_zenith_secant"] = np.asarray(sun_secants, dtype=dtype)
+        h5f["azimuth_difference"] = SYNTH_AZIMUTHS.astype(dtype)
+        h5f["satellite_zenith_secant"] = np.asarray(sat_secants, dtype=dtype)
+        refl = h5f.create_dataset("reflectance", data=np.asarray(reflectance, dtype=dtype))
+        refl.attrs["atmosphere"] = "us-standard"
+
+
+@contextlib.contextmanager
+def _rayleigh_with_lut_dir(rayleigh_dir, **kwargs):
+    """Get a Rayleigh object reading ``<rayleigh_dir>/rayleigh_only/rayleigh_lut_us-standard.h5``."""
+    from pyspectral.testing import override_config
+
+    config = {"rsr_dir": str(rayleigh_dir), "rayleigh_dir": str(rayleigh_dir), "download_from_internet": False}
+    with override_config(config):
+        yield rayleigh.Rayleigh("UFO", "ufo", atmosphere="us-standard", aerosol_type="rayleigh_only", **kwargs)
+
+
+def _lut_path(rayleigh_dir):
+    lut_dir = rayleigh_dir / "rayleigh_only"
+    lut_dir.mkdir(parents=True, exist_ok=True)
+    return lut_dir / "rayleigh_lut_us-standard.h5"
+
+
+def _legacy_reflectance(lut_path, sun_zenith, sat_zenith, azidiff, wavelength_index, dtype):
+    """Compute the reflectance the way pyspectral did before the angle-axis LUTs existed."""
+    import h5py
+    from geotiepoints.multilinear import MultilinearInterpolator
+
+    with h5py.File(lut_path, "r") as h5f:
+        sun_sec = h5f["sun_zenith_secant"][:].astype(dtype)
+        sat_sec = h5f["satellite_zenith_secant"][:].astype(dtype)
+        azi = h5f["azimuth_difference"][:].astype(dtype)
+        refl = h5f["reflectance"][wavelength_index].astype(dtype)
+    sun_zenith = np.clip(np.nan_to_num(sun_zenith), 0, np.rad2deg(np.arccos(1. / sun_sec.max())))
+    sat_zenith = np.clip(np.nan_to_num(sat_zenith), 0, np.rad2deg(np.arccos(1. / sat_sec.max())))
+    minterp = MultilinearInterpolator([sun_sec[0], azi[0], sat_sec[0]], [sun_sec[-1], azi[-1], sat_sec[-1]],
+                                      [len(sun_sec), len(azi), len(sat_sec)], dtype=dtype)
+    minterp.set_values(np.atleast_2d(refl.ravel()))
+    res = minterp(np.vstack((1. / np.cos(np.deg2rad(sun_zenith)), 180 - azidiff, 1. / np.cos(np.deg2rad(sat_zenith)))))
+    res *= 100
+    return np.clip(res.reshape(sun_zenith.shape), 0, 100)
+
+
+class TestSecantLUT:
+    """Test that LUTs in the original secant format keep giving the results they always gave."""
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("use_dask", [False, True])
+    def test_get_reflectance_is_unchanged(self, tmp_path, dtype, use_dask):
+        """Test that get_reflectance is bit-identical to the original implementation."""
+        sun_secants = np.linspace(1., 24.75, 20)
+        sat_secants = np.linspace(1., 3., 5)
+        lut_path = _lut_path(tmp_path)
+        _write_secant_lut(lut_path, sun_secants, sat_secants,
+                          _synthetic_normalised_reflectance(sun_secants, sat_secants))
+        rng = np.random.default_rng(0)
+        sun_zenith = rng.uniform(0, 100, 500).astype(dtype)
+        sun_zenith[::50] = np.nan
+        sat_zenith = rng.uniform(0, 90, 500).astype(dtype)
+        azidiff = rng.uniform(0, 180, 500).astype(dtype)
+        expected = _legacy_reflectance(lut_path, sun_zenith, sat_zenith, azidiff, 1, dtype)
+
+        args = [sun_zenith, sat_zenith, azidiff]
+        if use_dask:
+            args = [da.from_array(arr, chunks=200) for arr in args]
+        with _rayleigh_with_lut_dir(tmp_path) as rayl:
+            res = rayl.get_reflectance(*args, 0.5)
+
+        assert isinstance(res, da.Array if use_dask else np.ndarray)
+        res = np.asarray(res)
+        assert res.dtype == dtype
+        np.testing.assert_array_equal(res, expected)
+
+
+SYNTH_SUN_ANGLES = np.array([0., 60., 85., 89., 90., 91., 95.])
+SYNTH_SAT_ANGLES = np.array([0., 60., 80.])
+#: The secant of 90 degrees as a float32 LUT from libRadtran stores it
+SECANT_AT_90 = 1.63312395e16
+
+
+def _secants(angles):
+    secants = 1. / np.cos(np.deg2rad(angles))
+    secants[angles == 90.] = SECANT_AT_90
+    return secants
+
+
+def _synthetic_path_reflectance(sun_angles, sat_angles):
+    """Make a smooth un-normalised path reflectance (fraction) reaching zero at a sun zenith angle of 95 degrees."""
+    wvl = SYNTH_WAVELENGTHS[:, None, None, None]
+    sun = np.asarray(sun_angles)[None, :, None, None]
+    azi = SYNTH_AZIMUTHS[None, None, :, None]
+    sat = np.asarray(sat_angles)[None, None, None, :]
+    return (400. / wvl) ** 4 * (95. - sun) / 95. * (0.05 + 0.0001 * azi + 0.001 * sat)
+
+
+def _write_synthetic_twilight_secant_lut(path, dtype=np.float64):
+    """Write a secant LUT going beyond the terminator, with an unusable row at 90 degrees.
+
+    Returns the un-normalised path reflectance that the LUT was made from.
+
+    """
+    path_refl = _synthetic_path_reflectance(SYNTH_SUN_ANGLES, SYNTH_SAT_ANGLES)
+    sun_secants = _secants(SYNTH_SUN_ANGLES)
+    reflectance = path_refl * sun_secants[None, :, None, None]
+    reflectance[:, 4] = 1.e13
+    reflectance[1, 4] = 0.
+    _write_secant_lut(path, sun_secants, _secants(SYNTH_SAT_ANGLES), reflectance, dtype=dtype)
+    return path_refl
+
+
+def _read_lut(path):
+    import h5py
+
+    with h5py.File(path, "r") as h5f:
+        content = {name: dset[:] for name, dset in h5f.items()}
+        content["attrs"] = dict(h5f.attrs)
+        content["reflectance_attrs"] = dict(h5f["reflectance"].attrs)
+    return content
+
+
+class TestConvertLUTToAngleFormat:
+    """Test converting a secant-axis LUT to the angle-axis format."""
+
+    def test_axes_are_angles(self, tmp_path):
+        """Test that the secants are converted to angles, also beyond 90 degrees."""
+        _write_synthetic_twilight_secant_lut(tmp_path / "secant.h5")
+        rayleigh.convert_lut_to_angle_format(tmp_path / "secant.h5", tmp_path / "angle.h5")
+        lut = _read_lut(tmp_path / "angle.h5")
+        np.testing.assert_allclose(lut["sun_zenith_angle"], SYNTH_SUN_ANGLES, rtol=0, atol=1e-10)
+        np.testing.assert_allclose(lut["satellite_zenith_angle"], SYNTH_SAT_ANGLES, rtol=0, atol=1e-10)
+        np.testing.assert_array_equal(lut["azimuth_difference"], SYNTH_AZIMUTHS)
+        np.testing.assert_array_equal(lut["wavelengths"], SYNTH_WAVELENGTHS)
+        assert "sun_zenith_secant" not in lut
+        assert "satellite_zenith_secant" not in lut
+
+    def test_path_is_not_normalised(self, tmp_path):
+        """Test that the stored path reflectance is the reflectance divided by the secant."""
+        path_refl = _write_synthetic_twilight_secant_lut(tmp_path / "secant.h5")
+        rayleigh.convert_lut_to_angle_format(tmp_path / "secant.h5", tmp_path / "angle.h5")
+        lut = _read_lut(tmp_path / "angle.h5")
+        good_rows = [0, 1, 2, 3, 5, 6]
+        np.testing.assert_allclose(lut["reflectance"][:, good_rows], path_refl[:, good_rows], rtol=1e-12, atol=1e-15)
+        assert lut["attrs"]["format_version"] == "2.0"
+        assert lut["attrs"]["path_normalization"] == "none"
+        assert "secant.h5" in lut["attrs"]["source"]
+        assert lut["reflectance_attrs"]["atmosphere"] == "us-standard"
+        assert lut["reflectance_attrs"]["2-axis"] == "sun zenith angle"
+        assert lut["reflectance_attrs"]["4-axis"] == "satellite zenith angle"
+
+    def test_unusable_row_is_rebuilt(self, tmp_path, caplog):
+        """Test that the row with a huge secant is interpolated from its neighbours in angle."""
+        path_refl = _write_synthetic_twilight_secant_lut(tmp_path / "secant.h5")
+        with caplog.at_level("INFO"):
+            rayleigh.convert_lut_to_angle_format(tmp_path / "secant.h5", tmp_path / "angle.h5")
+        lut = _read_lut(tmp_path / "angle.h5")
+        refl = lut["reflectance"]
+        np.testing.assert_allclose(refl[:, 4], (path_refl[:, 3] + path_refl[:, 5]) / 2, rtol=1e-12)
+        assert np.isfinite(refl).all()
+        assert (refl >= 0).all()
+        np.testing.assert_array_equal(lut["attrs"]["rebuilt_sun_zenith_angles"], [90.])
+        assert "90" in caplog.text
+        assert "rebuilt" in caplog.text
+
+    def test_unusable_rows_are_rebuilt_with_uneven_neighbours(self, tmp_path):
+        """Test the interpolation weights of a rebuilt row and that infinite secants are handled."""
+        sun_angles = np.array([0., 80., 90., 92.])
+        path_refl = _synthetic_path_reflectance(sun_angles, SYNTH_SAT_ANGLES)
+        sun_secants = _secants(sun_angles)
+        sun_secants[2] = np.inf
+        reflectance = path_refl * sun_secants[None, :, None, None]
+        reflectance[:, 2] = np.nan
+        _write_secant_lut(tmp_path / "secant.h5", sun_secants, _secants(SYNTH_SAT_ANGLES), reflectance)
+        rayleigh.convert_lut_to_angle_format(tmp_path / "secant.h5", tmp_path / "angle.h5")
+        lut = _read_lut(tmp_path / "angle.h5")
+        np.testing.assert_allclose(lut["sun_zenith_angle"], sun_angles, rtol=0, atol=1e-10)
+        expected = path_refl[:, 1] + (path_refl[:, 3] - path_refl[:, 1]) * 10. / 12.
+        np.testing.assert_allclose(lut["reflectance"][:, 2], expected, rtol=1e-12)
+
+    def test_negative_values_are_set_to_zero(self, tmp_path):
+        """Test that the path reflectance is never negative."""
+        sun_secants = _secants(SYNTH_SUN_ANGLES)
+        reflectance = _synthetic_path_reflectance(SYNTH_SUN_ANGLES, SYNTH_SAT_ANGLES) * sun_secants[None, :, None, None]
+        reflectance[0, 5, 0, 0] = 1.e-3  # a negative secant makes this a negative path reflectance
+        _write_secant_lut(tmp_path / "secant.h5", sun_secants, _secants(SYNTH_SAT_ANGLES), reflectance)
+        rayleigh.convert_lut_to_angle_format(tmp_path / "secant.h5", tmp_path / "angle.h5")
+        refl = _read_lut(tmp_path / "angle.h5")["reflectance"]
+        assert refl[0, 5, 0, 0] == 0
+        assert (refl >= 0).all()
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_dtype_is_preserved(self, tmp_path, dtype):
+        """Test that the converted LUT has the dtype of the original."""
+        _write_synthetic_twilight_secant_lut(tmp_path / "secant.h5", dtype=dtype)
+        rayleigh.convert_lut_to_angle_format(tmp_path / "secant.h5", tmp_path / "angle.h5")
+        lut = _read_lut(tmp_path / "angle.h5")
+        for name in ("reflectance", "sun_zenith_angle", "satellite_zenith_angle", "azimuth_difference", "wavelengths"):
+            assert lut[name].dtype == dtype
+
+    def test_angles_can_be_rounded(self, tmp_path):
+        """Test rounding away the noise of angles computed from single precision secants."""
+        _write_synthetic_twilight_secant_lut(tmp_path / "secant.h5", dtype=np.float32)
+        rayleigh.convert_lut_to_angle_format(tmp_path / "secant.h5", tmp_path / "angle.h5", angle_decimals=3)
+        lut = _read_lut(tmp_path / "angle.h5")
+        np.testing.assert_array_equal(lut["sun_zenith_angle"], SYNTH_SUN_ANGLES.astype(np.float32))
+        np.testing.assert_array_equal(lut["satellite_zenith_angle"], SYNTH_SAT_ANGLES.astype(np.float32))
+
+    def test_angles_are_sorted(self, tmp_path):
+        """Test that the sun zenith angles are stored in increasing order together with their rows."""
+        order = [6, 0, 1, 2, 3, 4, 5]
+        path_refl = _synthetic_path_reflectance(SYNTH_SUN_ANGLES, SYNTH_SAT_ANGLES)
+        sun_secants = _secants(SYNTH_SUN_ANGLES)
+        reflectance = path_refl * sun_secants[None, :, None, None]
+        _write_secant_lut(tmp_path / "secant.h5", sun_secants[order], _secants(SYNTH_SAT_ANGLES),
+                          reflectance[:, order])
+        rayleigh.convert_lut_to_angle_format(tmp_path / "secant.h5", tmp_path / "angle.h5")
+        lut = _read_lut(tmp_path / "angle.h5")
+        np.testing.assert_allclose(lut["sun_zenith_angle"], SYNTH_SUN_ANGLES, rtol=0, atol=1e-10)
+        np.testing.assert_allclose(lut["reflectance"][:, [0, 3, 6]], path_refl[:, [0, 3, 6]], rtol=1e-12, atol=1e-15)
+
+
+class TestMultilinearInterpolation:
+    """Test the multilinear interpolation on axes with uneven steps."""
+
+    axes = (np.array([0., 10., 40.]), np.array([0., 90., 180.]), np.array([0., 60.]))
+    values = np.arange(18.).reshape((3, 3, 2)) ** 2
+
+    def _interpolate(self, *points, dtype=np.float64):
+        axes = tuple(axis.astype(dtype) for axis in self.axes)
+        points = tuple(np.array(point, dtype=dtype) for point in points)
+        return rayleigh._multilinear_interpolation(axes, self.values.astype(dtype), points)
+
+    def test_exact_at_nodes(self):
+        """Test that the values at the grid nodes are returned unchanged."""
+        res = self._interpolate([0., 10., 40., 10.], [0., 90., 180., 180.], [0., 60., 60., 0.])
+        np.testing.assert_array_equal(res, [0., 81., 289., 100.])
+
+    def test_linear_between_nodes_along_one_axis(self):
+        """Test that the interpolation is linear in the coordinate, not in the index."""
+        res = self._interpolate([20., 25., 10.], [0., 0., 30.], [0., 0., 60.])
+        # nodes used: (10, 0, 0) = 36, (40, 0, 0) = 144, (10, 0, 60) = 49, (10, 90, 60) = 81
+        np.testing.assert_allclose(res, [36. + (144. - 36.) / 3., 36. + (144. - 36.) / 2., 49. + (81. - 49.) / 3.],
+                                   rtol=1e-14)
+
+    def test_cell_centre_is_mean_of_corners(self):
+        """Test the interpolation in all three dimensions at once."""
+        res = self._interpolate([25.], [135.], [30.])
+        np.testing.assert_allclose(res, [self.values[1:, 1:, :].mean()], rtol=1e-14)
+
+    def test_points_outside_are_clipped_to_axis_range(self):
+        """Test that points outside of the grid get the value at the edge of the grid."""
+        res = self._interpolate([-5., 50., 10.], [0., 200., -10.], [0., 60., 75.])
+        np.testing.assert_array_equal(res, [0., 289., 49.])
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_dtype_and_shape_are_preserved(self, dtype):
+        """Test that the result has the dtype and the shape of the input."""
+        res = self._interpolate([[20., 25.], [10., 0.]], [[0., 0.], [30., 0.]], [[0., 0.], [60., 0.]], dtype=dtype)
+        assert res.dtype == dtype
+        assert res.shape == (2, 2)
+        np.testing.assert_allclose(res, [[72., 90.], [49. + 32. / 3., 0.]], rtol=1e-6)
+
+
+SYNTH_WIDE_SAT_ANGLES = np.array([0., 60., 80., 89.])
+#: Index of the 500 nm wavelength in the synthetic LUTs, 0.5 in the micrometers that the Rayleigh class takes
+WVL_500 = 1
+
+
+def _write_angle_lut(path, sun_angles, sat_angles, path_reflectance, dtype=np.float64):
+    """Write a LUT in the angle format: zenith angle axes and an un-normalised path reflectance."""
+    import h5py
+
+    with h5py.File(path, "w") as h5f:
+        h5f.attrs["format_version"] = "2.0"
+        h5f.attrs["path_normalization"] = "none"
+        h5f["wavelengths"] = SYNTH_WAVELENGTHS.astype(dtype)
+        h5f["sun_zenith_angle"] = np.asarray(sun_angles, dtype=dtype)
+        h5f["azimuth_difference"] = SYNTH_AZIMUTHS.astype(dtype)
+        h5f["satellite_zenith_angle"] = np.asarray(sat_angles, dtype=dtype)
+        h5f["reflectance"] = np.asarray(path_reflectance, dtype=dtype)
+
+
+@pytest.fixture
+def angle_lut_dir(tmp_path):
+    """Create a synthetic angle-axis LUT reaching to 95 degrees sun zenith angle and 89 degrees view angle."""
+    _write_angle_lut(_lut_path(tmp_path), SYNTH_SUN_ANGLES, SYNTH_WIDE_SAT_ANGLES,
+                     _synthetic_path_reflectance(SYNTH_SUN_ANGLES, SYNTH_WIDE_SAT_ANGLES))
+    return tmp_path
+
+
+@pytest.fixture
+def angle_lut_rayleigh(angle_lut_dir):
+    """Get a Rayleigh object using the synthetic angle-axis LUT."""
+    with _rayleigh_with_lut_dir(angle_lut_dir) as rayl:
+        yield rayl
+
+
+def _expected_path_percent(sun_angle, azimuth, sat_angle):
+    """Get the path reflectance in percent that the synthetic LUT was made from, for 500 nm."""
+    azimuth_index = list(SYNTH_AZIMUTHS).index(azimuth)
+    return 100 * _synthetic_path_reflectance([sun_angle], [sat_angle])[WVL_500, 0, azimuth_index, 0]
+
+
+class TestPathReflectanceFromAngleLUT:
+    """Test getting the un-normalised path reflectance from an angle-axis LUT."""
+
+    def test_exact_at_nodes(self, angle_lut_rayleigh):
+        """Test that the LUT values are returned in percent at the grid nodes."""
+        res = angle_lut_rayleigh.get_path_reflectance(
+            np.array([0., 60., 89., 91.]), np.array([0., 60., 80., 89.]), np.array([180., 180., 180., 180.]), 0.5)
+        expected = [_expected_path_percent(0., 0., 0.), _expected_path_percent(60., 0., 60.),
+                    _expected_path_percent(89., 0., 80.), _expected_path_percent(91., 0., 89.)]
+        np.testing.assert_allclose(res, expected, rtol=1e-12)
+
+    def test_azimuth_convention(self, angle_lut_rayleigh):
+        """Test that the LUT's azimuth coordinate is 180 degrees minus the azimuth difference, as in get_reflectance."""
+        res = angle_lut_rayleigh.get_path_reflectance(
+            np.array([60., 60., 60.]), np.array([60., 60., 60.]), np.array([0., 60., 120.]), 0.5)
+        expected = [_expected_path_percent(60., 180., 60.), _expected_path_percent(60., 120., 60.),
+                    _expected_path_percent(60., 60., 60.)]
+        np.testing.assert_allclose(res, expected, rtol=1e-12)
+        assert res[0] > res[1] > res[2]
+
+    def test_linear_in_angle_between_nodes(self, angle_lut_rayleigh):
+        """Test the interpolation between nodes that are not evenly spaced."""
+        res = angle_lut_rayleigh.get_path_reflectance(
+            np.array([86., 30.]), np.array([0., 70.]), np.array([180., 180.]), 0.5)
+        expected = [0.75 * _expected_path_percent(85., 0., 0.) + 0.25 * _expected_path_percent(89., 0., 0.),
+                    0.25 * (_expected_path_percent(0., 0., 60.) + _expected_path_percent(60., 0., 60.) +
+                            _expected_path_percent(0., 0., 80.) + _expected_path_percent(60., 0., 80.))]
+        np.testing.assert_allclose(res, expected, rtol=1e-12)
+
+    def test_continuous_through_the_terminator(self, angle_lut_rayleigh):
+        """Test that the path is finite, positive and continuous through 90 degrees, and zero past the LUT's end."""
+        sun_zenith = np.linspace(85., 100., 301)
+        res = angle_lut_rayleigh.get_path_reflectance(sun_zenith, np.full(301, 30.), np.full(301, 90.), 0.5)
+        assert np.isfinite(res).all()
+        assert (res >= 0).all()
+        assert (res[sun_zenith < 95.] > 0).all()
+        steps = np.diff(res)
+        assert (steps <= 0).all()
+        assert np.abs(steps).max() < 0.02 * res[0]
+        np.testing.assert_array_equal(res[sun_zenith >= 95.], 0)
+
+    def test_large_view_angles_are_used(self, angle_lut_rayleigh):
+        """Test that the view angle is used up to the end of the LUT's axis and clipped there."""
+        res = angle_lut_rayleigh.get_path_reflectance(
+            np.array([60., 60., 60., 60.]), np.array([70.5, 80., 89., 89.9]), np.array([180., 180., 180., 180.]), 0.5)
+        assert res[0] < res[1] < res[2]
+        np.testing.assert_allclose(res[1:], [_expected_path_percent(60., 0., 80.), _expected_path_percent(60., 0., 89.),
+                                             _expected_path_percent(60., 0., 89.)], rtol=1e-12)
+
+    def test_nan_angles_are_handled_like_zero(self, angle_lut_rayleigh):
+        """Test that invalid angles are treated like get_reflectance treats them."""
+        res = angle_lut_rayleigh.get_path_reflectance(
+            np.array([np.nan, 60.]), np.array([60., np.nan]), np.array([180., 180.]), 0.5)
+        np.testing.assert_allclose(res, [_expected_path_percent(0., 0., 60.), _expected_path_percent(60., 0., 0.)],
+                                   rtol=1e-12)
+
+    @pytest.mark.parametrize("lut_dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("use_dask", [False, True])
+    def test_dtype_and_laziness_are_preserved(self, tmp_path, lut_dtype, dtype, use_dask):
+        """Test that the result has the dtype of the angles and that dask arrays stay lazy with their chunks."""
+        _write_angle_lut(_lut_path(tmp_path), SYNTH_SUN_ANGLES, SYNTH_WIDE_SAT_ANGLES,
+                         _synthetic_path_reflectance(SYNTH_SUN_ANGLES, SYNTH_WIDE_SAT_ANGLES), dtype=lut_dtype)
+        angles = [np.array([[86., 91., 30.], [60., 97., 0.]], dtype=dtype),
+                  np.array([[0., 89., 65.], [85., 10., 0.]], dtype=dtype),
+                  np.array([[180., 180., 30.], [70., 0., 180.]], dtype=dtype)]
+        with _rayleigh_with_lut_dir(tmp_path) as rayl:
+            expected = rayl.get_path_reflectance(*[arr.astype(np.float64) for arr in angles], 0.5)
+            if use_dask:
+                angles = [da.from_array(arr, chunks=(1, 2)) for arr in angles]
+            with unittest.mock.patch.object(rayl, "_interp_path_reflectance_by_angles",
+                                            wraps=rayl._interp_path_reflectance_by_angles) as interp:
+                res = rayl.get_path_reflectance(*angles, 0.5)
+                assert interp.called is not use_dask
+
+        if use_dask:
+            assert isinstance(res, da.Array)
+            assert res.chunks == ((1, 1), (2, 1))
+            assert res.dtype == dtype
+            res = res.compute()
+        assert isinstance(res, np.ndarray)
+        assert res.dtype == dtype
+        np.testing.assert_allclose(res, expected, rtol=2e-6, atol=1e-6)
+
+    def test_wavelength_outside_range_gives_zero(self, angle_lut_rayleigh):
+        """Test that there is no path reflectance for wavelengths that the LUT does not cover."""
+        res = angle_lut_rayleigh.get_path_reflectance(np.array([60.]), np.array([60.]), np.array([180.]), 1.2)
+        np.testing.assert_array_equal(res, [0.])
+
+    @pytest.mark.parametrize("use_dask", [False, True])
+    def test_airmass_normalises_the_path(self, angle_lut_rayleigh, use_dask):
+        """Test that the path is multiplied by the air mass that the caller supplies."""
+        angles = [np.array([60., 89., 91.]), np.array([0., 60., 80.]), np.array([180., 180., 180.])]
+        airmass = np.array([2., 26.96, 37.92])
+        plain = angle_lut_rayleigh.get_path_reflectance(*angles, 0.5)
+        if use_dask:
+            angles = [da.from_array(arr, chunks=2) for arr in angles]
+            airmass = da.from_array(airmass, chunks=2)
+        res = angle_lut_rayleigh.get_path_reflectance(*angles, 0.5, airmass=airmass)
+        assert isinstance(res, da.Array if use_dask else np.ndarray)
+        np.testing.assert_allclose(res, plain * np.array([2., 26.96, 37.92]), rtol=1e-12)
+
+    def test_result_is_clipped_to_valid_reflectances(self, angle_lut_rayleigh):
+        """Test that a large air mass can't make the reflectance exceed 100 percent."""
+        res = angle_lut_rayleigh.get_path_reflectance(np.array([60.]), np.array([0.]), np.array([180.]), 0.5,
+                                                      airmass=np.array([1000.]))
+        np.testing.assert_array_equal(res, [100.])
+
+    def test_redband_relaxes_the_path(self, angle_lut_rayleigh):
+        """Test that the path is reduced over bright scenes like in get_reflectance."""
+        angles = [np.array([60., 60., 60.]), np.array([0., 0., 0.]), np.array([180., 180., 180.])]
+        plain = angle_lut_rayleigh.get_path_reflectance(*angles, 0.5)
+        res = angle_lut_rayleigh.get_path_reflectance(*angles, 0.5, redband=np.array([10., 60., 100.]))
+        np.testing.assert_allclose(res, plain * [1., 0.5, 0.], rtol=1e-12)
+
+
+@pytest.fixture
+def secant_lut_rayleigh(tmp_path):
+    """Get a Rayleigh object using a synthetic LUT in the original format, reaching to 87.7 and 70.5 degrees."""
+    sun_secants = np.linspace(1., 24.75, 20)
+    sat_secants = np.linspace(1., 3., 5)
+    _write_secant_lut(_lut_path(tmp_path), sun_secants, sat_secants,
+                      _synthetic_normalised_reflectance(sun_secants, sat_secants))
+    with _rayleigh_with_lut_dir(tmp_path) as rayl:
+        yield rayl
+
+
+class TestPathReflectanceFromSecantLUT:
+    """Test getting the un-normalised path reflectance from a LUT in the original format."""
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("use_dask", [False, True])
+    def test_is_reflectance_times_cosine(self, secant_lut_rayleigh, dtype, use_dask):
+        """Test that the normalisation of the LUT is taken out again."""
+        sun_zenith = np.array([0., 30., 60., 75., 87.], dtype=dtype)
+        sat_zenith = np.array([0., 20., 40., 60., 70.], dtype=dtype)
+        azidiff = np.array([0., 45., 90., 135., 180.], dtype=dtype)
+        normalised = secant_lut_rayleigh.get_reflectance(sun_zenith, sat_zenith, azidiff, 0.5)
+        args = [sun_zenith, sat_zenith, azidiff]
+        if use_dask:
+            args = [da.from_array(arr, chunks=2) for arr in args]
+
+        res = secant_lut_rayleigh.get_path_reflectance(*args, 0.5)
+
+        if use_dask:
+            assert isinstance(res, da.Array)
+            assert res.chunks == ((2, 2, 1),)
+            res = res.compute()
+        assert res.dtype == dtype
+        np.testing.assert_allclose(res, normalised * np.cos(np.deg2rad(sun_zenith)), rtol=1e-6)
+        assert (res > 0).all()
+
+    def test_frozen_beyond_the_axes(self, secant_lut_rayleigh):
+        """Test that the path stays at the value of the last sun and view angles of the LUT."""
+        max_sun_zenith = np.rad2deg(np.arccos(1 / 24.75))
+        max_sat_zenith = np.rad2deg(np.arccos(1 / 3.))
+        at_the_edge = secant_lut_rayleigh.get_path_reflectance(
+            np.array([max_sun_zenith]), np.array([max_sat_zenith]), np.array([90.]), 0.5)
+        res = secant_lut_rayleigh.get_path_reflectance(
+            np.array([88., 90., 95., np.nan]), np.array([75., 89., 89., 89.]), np.array([90., 90., 90., 90.]), 0.5)
+        np.testing.assert_allclose(res[:3], np.repeat(at_the_edge, 3), rtol=1e-12)
+        assert np.isfinite(res).all()
+
+
+class TestReflectanceFromAngleLUT:
+    """Test that get_reflectance keeps returning a 1 / cos(sun zenith angle) normalised path with an angle-axis LUT."""
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("use_dask", [False, True])
+    def test_is_path_reflectance_over_cosine(self, angle_lut_rayleigh, dtype, use_dask):
+        """Test the plane-parallel normalisation below the maximum sun zenith angle."""
+        sun_zenith = np.array([0., 30., 60., 86., 87.9], dtype=dtype)
+        sat_zenith = np.array([0., 20., 70., 85., 89.], dtype=dtype)
+        azidiff = np.array([0., 45., 90., 135., 180.], dtype=dtype)
+        path = angle_lut_rayleigh.get_path_reflectance(sun_zenith, sat_zenith, azidiff, 0.5)
+        args = [sun_zenith, sat_zenith, azidiff]
+        if use_dask:
+            args = [da.from_array(arr, chunks=2) for arr in args]
+
+        res = angle_lut_rayleigh.get_reflectance(*args, 0.5)
+
+        if use_dask:
+            assert isinstance(res, da.Array)
+            assert res.chunks == ((2, 2, 1),)
+            res = res.compute()
+        assert res.dtype == dtype
+        np.testing.assert_allclose(res, path / np.cos(np.deg2rad(sun_zenith)), rtol=1e-5)
+        assert res[4] > 100 * 0.05 * (95. - 87.9) / 95. / np.cos(np.deg2rad(87.9))  # the view angle of 89 is used
+
+    def test_frozen_above_88_degrees_by_default(self, angle_lut_rayleigh):
+        """Test that the normalised path stays at its value at 88 degrees, where 1 / cos stops making sense."""
+        at_88 = angle_lut_rayleigh.get_reflectance(np.array([88.]), np.array([30.]), np.array([90.]), 0.5)
+        res = angle_lut_rayleigh.get_reflectance(
+            np.array([87., 88.5, 90., 91., 99.]), np.full(5, 30.), np.full(5, 90.), 0.5)
+        assert res[0] < at_88[0]
+        np.testing.assert_allclose(res[1:], np.repeat(at_88, 4), rtol=1e-12)
+
+    def test_maximum_sun_zenith_angle_is_configurable(self, angle_lut_dir):
+        """Test choosing where the normalised path is frozen."""
+        with _rayleigh_with_lut_dir(angle_lut_dir, max_sun_zenith=80.) as rayl:
+            assert rayl.max_sun_zenith == 80.
+            res = rayl.get_reflectance(np.array([70., 80., 85., 91.]), np.full(4, 30.), np.full(4, 90.), 0.5)
+            path = rayl.get_path_reflectance(np.array([70., 80.]), np.full(2, 30.), np.full(2, 90.), 0.5)
+        np.testing.assert_allclose(res, path[[0, 1, 1, 1]] / np.cos(np.deg2rad([70., 80., 80., 80.])), rtol=1e-12)
+
+    @pytest.mark.parametrize("max_sun_zenith", [90., 95., 0., -1.])
+    def test_maximum_sun_zenith_angle_must_be_below_90(self, angle_lut_dir, max_sun_zenith):
+        """Test that a maximum where 1 / cos is singular or negative is refused."""
+        with pytest.raises(ValueError, match="max_sun_zenith"):
+            with _rayleigh_with_lut_dir(angle_lut_dir, max_sun_zenith=max_sun_zenith):
+                pass
+
+    def test_default_maximum_sun_zenith_angle(self, angle_lut_rayleigh):
+        """Test the default sun zenith angle above which the normalised path is frozen."""
+        assert angle_lut_rayleigh.max_sun_zenith == 88.
+
+    def test_nan_angles_are_handled_like_zero(self, angle_lut_rayleigh):
+        """Test that invalid angles are treated like with a LUT in the original format."""
+        res = angle_lut_rayleigh.get_reflectance(np.array([np.nan]), np.array([np.nan]), np.array([180.]), 0.5)
+        np.testing.assert_allclose(res, [_expected_path_percent(0., 0., 0.)], rtol=1e-12)
+
+
+class TestRoundTrip:
+    """Test that converting a LUT to the angle format does not change what it gives."""
+
+    @pytest.mark.parametrize("use_dask", [False, True])
+    def test_converted_lut_gives_the_same_reflectance_at_the_nodes(self, tmp_path, use_dask):
+        """Test get_reflectance on the nodes of the original LUT, edges included."""
+        sun_secants = np.linspace(1., 24.75, 20)
+        sat_secants = np.linspace(1., 3., 5)
+        old_dir, new_dir = tmp_path / "old", tmp_path / "new"
+        _write_secant_lut(_lut_path(old_dir), sun_secants, sat_secants,
+                          _synthetic_normalised_reflectance(sun_secants, sat_secants))
+        rayleigh.convert_lut_to_angle_format(_lut_path(old_dir), _lut_path(new_dir))
+        sun_zenith, sat_zenith, azidiff = np.meshgrid(np.rad2deg(np.arccos(1 / sun_secants)),
+                                                      np.rad2deg(np.arccos(1 / sat_secants)),
+                                                      np.array([0., 17., 60., 111., 180.]), indexing="ij")
+        args = [sun_zenith, sat_zenith, azidiff]
+        if use_dask:
+            args = [da.from_array(arr, chunks=(7, 5, 5)) for arr in args]
+
+        with _rayleigh_with_lut_dir(old_dir) as rayl:
+            expected = np.asarray(rayl.get_reflectance(*args, 0.45))
+            expected_path = np.asarray(rayl.get_path_reflectance(*args, 0.45))
+        with _rayleigh_with_lut_dir(new_dir) as rayl:
+            res = np.asarray(rayl.get_reflectance(*args, 0.45))
+            res_path = np.asarray(rayl.get_path_reflectance(*args, 0.45))
+
+        assert expected.min() > 1.
+        np.testing.assert_allclose(res, expected, rtol=1e-9)
+        np.testing.assert_allclose(res_path, expected_path, rtol=1e-9)
+
+
+class TestLocalLUTFile:
+    """Test pointing the Rayleigh class at a LUT file instead of the downloaded ones."""
+
+    @staticmethod
+    def _write_lut(path):
+        _write_angle_lut(path, SYNTH_SUN_ANGLES, SYNTH_WIDE_SAT_ANGLES,
+                         _synthetic_path_reflectance(SYNTH_SUN_ANGLES, SYNTH_WIDE_SAT_ANGLES))
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _config(tmp_path, **options):
+        from pyspectral.testing import override_config
+
+        config = {"rsr_dir": str(tmp_path), "rayleigh_dir": str(tmp_path), "download_from_internet": True}
+        with override_config({**config, **options}), \
+                unittest.mock.patch("pyspectral.rayleigh.download_luts") as download:
+            yield download
+
+    @pytest.mark.parametrize("as_type", [str, Path])
+    def test_lut_filename_argument(self, tmp_path, as_type):
+        """Test giving the LUT file to the constructor: it is used, and nothing is downloaded."""
+        lut_path = tmp_path / "somewhere" / "my_lut.h5"
+        lut_path.parent.mkdir()
+        self._write_lut(lut_path)
+        with self._config(tmp_path) as download:
+            rayl = rayleigh.Rayleigh("UFO", "ufo", lut_filename=as_type(lut_path))
+            res = rayl.get_path_reflectance(np.array([91.]), np.array([89.]), np.array([180.]), 0.5)
+        download.assert_not_called()
+        assert rayl.reflectance_lut_filename == lut_path
+        np.testing.assert_allclose(res, [_expected_path_percent(91., 0., 89.)], rtol=1e-12)
+
+    @pytest.mark.parametrize("atmosphere_key", ["midlatitude summer", "midlatitude_summer"])
+    def test_lut_file_from_config(self, tmp_path, atmosphere_key):
+        """Test configuring the LUT file of one aerosol type and atmosphere."""
+        lut_path = tmp_path / "my_lut.h5"
+        self._write_lut(lut_path)
+        lut_files = {"rayleigh_only": {atmosphere_key: str(lut_path)}}
+        with self._config(tmp_path, rayleigh_lut_files=lut_files) as download:
+            rayl = rayleigh.Rayleigh("UFO", "ufo", atmosphere="midlatitude summer", aerosol_type="rayleigh_only")
+        download.assert_not_called()
+        assert rayl.reflectance_lut_filename == lut_path
+
+    @pytest.mark.parametrize(
+        ("atmosphere", "aerosol_type"),
+        [("us-standard", "rayleigh_only"), ("midlatitude summer", "desert_aerosol")],
+    )
+    def test_configured_lut_file_is_only_for_its_aerosol_type_and_atmosphere(self, tmp_path, atmosphere, aerosol_type):
+        """Test that the other LUTs are still the downloaded ones."""
+        lut_files = {"rayleigh_only": {"midlatitude summer": str(tmp_path / "my_lut.h5")}}
+        with self._config(tmp_path, rayleigh_lut_files=lut_files) as download:
+            rayl = rayleigh.Rayleigh("UFO", "ufo", atmosphere=atmosphere, aerosol_type=aerosol_type)
+        download.assert_called_once_with(aerosol_types=[aerosol_type])
+        expected = tmp_path / aerosol_type / f"rayleigh_lut_{atmosphere.replace(' ', '_')}.h5"
+        assert rayl.reflectance_lut_filename == expected
+
+    def test_lut_filename_argument_wins_over_config(self, tmp_path):
+        """Test that the constructor argument has priority."""
+        lut_files = {"rayleigh_only": {"us-standard": str(tmp_path / "configured.h5")}}
+        with self._config(tmp_path, rayleigh_lut_files=lut_files):
+            rayl = rayleigh.Rayleigh("UFO", "ufo", atmosphere="us-standard", aerosol_type="rayleigh_only",
+                                     lut_filename=tmp_path / "argument.h5")
+        assert rayl.reflectance_lut_filename == tmp_path / "argument.h5"
+
+
+class TestSelectedLUTVersion:
+    """Test the version check of the LUTs when the angle-axis LUT is selected for the rayleigh_only aerosol type."""
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _luts_on_disk(tmp_path, rayleigh_only_version, **config_options):
+        """Fake up-to-date default LUTs on disk, with the given version of the rayleigh_only LUT."""
+        from pyspectral.testing import mock_rayleigh_luts, override_config
+        from pyspectral.utils import ATM_CORRECTION_LUT_VERSION
+
+        config = {"rsr_dir": str(tmp_path), "rayleigh_dir": str(tmp_path), "download_from_internet": True}
+        with override_config({**config, **config_options}), mock_rayleigh_luts(rayleigh_dir=tmp_path), \
+                unittest.mock.patch("pyspectral.rayleigh.download_luts") as download:
+            version_filename = ATM_CORRECTION_LUT_VERSION["rayleigh_only"]["filename"]
+            (tmp_path / "rayleigh_only" / version_filename).write_text(rayleigh_only_version)
+            yield download
+
+    def test_check_and_download_only_fetches_the_selected_version(self, tmp_path):
+        """Test that selecting v2.0.0 makes the v1.0.1 rayleigh_only LUT outdated, and no other."""
+        with self._luts_on_disk(tmp_path, "v1.0.1", rayleigh_lut_versions={"rayleigh_only": "v2.0.0"}) as download:
+            rayleigh.check_and_download()
+        download.assert_called_once_with(aerosol_types=["rayleigh_only"], dry_run=False)
+
+    def test_check_and_download_accepts_the_selected_version(self, tmp_path):
+        """Test that nothing is downloaded when the selected version is there."""
+        with self._luts_on_disk(tmp_path, "v2.0.0", rayleigh_lut_versions={"rayleigh_only": "v2.0.0"}) as download:
+            rayleigh.check_and_download()
+        download.assert_not_called()
+
+    def test_check_and_download_replaces_a_version_that_is_not_selected(self, tmp_path):
+        """Test that the default version is fetched again when the angle-axis LUT is there but not selected."""
+        with self._luts_on_disk(tmp_path, "v2.0.0") as download:
+            rayleigh.check_and_download()
+        download.assert_called_once_with(aerosol_types=["rayleigh_only"], dry_run=False)
+
+    @pytest.mark.parametrize(("aerosol_type", "exp_download"), [("rayleigh_only", True), ("desert_aerosol", False)])
+    def test_rayleigh_downloads_the_selected_version(self, tmp_path, aerosol_type, exp_download):
+        """Test that creating a Rayleigh object fetches the selected version, for its aerosol type only."""
+        with self._luts_on_disk(tmp_path, "v1.0.1", rayleigh_lut_versions={"rayleigh_only": "v2.0.0"}) as download:
+            rayleigh.Rayleigh("UFO", "ufo", aerosol_type=aerosol_type)
+        if exp_download:
+            download.assert_called_once_with(aerosol_types=[aerosol_type])
+        else:
+            download.assert_not_called()
