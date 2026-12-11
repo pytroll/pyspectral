@@ -414,9 +414,9 @@ class Rayleigh(RayleighConfigBaseClass):
         return res
 
     def get_corrected_reflectance(self, refl, sun_zenith, sat_zenith, azidiff, band_name_or_wavelength, *,
-                                  sun_airmass=None, airmass="li_shibata",
+                                  sun_airmass=None, airmass="li_shibata", surface_height=None,
                                   transmittance=True, ozone_correction=True, elevation=True, spherical_albedo=True,
-                                  redband=None):
+                                  redband=None, return_path=False):
         """Correct top of atmosphere reflectances for the atmosphere.
 
         Args:
@@ -428,24 +428,30 @@ class Rayleigh(RayleighConfigBaseClass):
             sun_airmass: The air mass that the reflectances were normalised with.
             airmass: The air mass to compute when ``sun_airmass`` is not
                 given: "li_shibata" or "plane".
+            surface_height: Height of the surface in meters, an array or a number.
             transmittance: Not implemented yet, must be False.
             ozone_correction: Not implemented yet, must be False.
-            elevation: Not implemented yet, must be False.
+            elevation: Scale the path with the pressure at the height of the surface.
             spherical_albedo: Not implemented yet, must be False.
             redband: Optional reflectances in percent of a red band, to
                 reduce the correction over bright scenes.
+            return_path: Also return the path reflectance that was subtracted.
 
         Returns:
-            The corrected reflectances in percent.
+            The corrected reflectances in percent. With ``return_path`` a
+            tuple of these and the path reflectance in percent, normalised
+            with the sun air mass and scaled to the height of the surface.
 
         """
         if airmass not in AIRMASS_FUNCTIONS:
             raise ValueError(f"Unknown air mass '{airmass}', must be one of {sorted(AIRMASS_FUNCTIONS)}")
-        if transmittance or ozone_correction or elevation or spherical_albedo:
+        if transmittance or ozone_correction or spherical_albedo:
             raise NotImplementedError("Only the subtraction of the path reflectance is implemented")
 
         arrays = _as_one_array_type(refl=refl, sun_zenith=sun_zenith, sat_zenith=sat_zenith, azidiff=azidiff,
-                                    sun_airmass=sun_airmass, redband=redband)
+                                    sun_airmass=sun_airmass, redband=redband,
+                                    surface_height=surface_height if elevation else None)
+        refl = arrays["refl"]
         angles = (arrays["sun_zenith"], arrays["sat_zenith"], arrays["azidiff"])
         if sun_airmass is None and airmass == "plane":
             # the plane-parallel normalisation with its limits at low sun, exactly as get_reflectance does it
@@ -456,17 +462,27 @@ class Rayleigh(RayleighConfigBaseClass):
             path = self._get_reflectance(self._interp_path_reflectance_by_angles, *angles, band_name_or_wavelength)
             path_is_normalised = False
 
-        return _call_on_blocks(self._correct_reflectance, arrays["refl"], path, arrays["sun_zenith"],
-                               arrays["sun_airmass"], arrays["redband"],
-                               airmass=airmass, path_is_normalised=path_is_normalised)
+        path = _call_on_blocks(self._normalise_and_scale_path, path, arrays["sun_zenith"], arrays["sun_airmass"],
+                               arrays["surface_height"], airmass=airmass, path_is_normalised=path_is_normalised,
+                               out_dtype=refl.dtype)
+        res = _call_on_blocks(self._correct_reflectance, refl, path, arrays["redband"])
+        return (res, path) if return_path else res
 
     @staticmethod
-    def _correct_reflectance(refl, path, sun_zenith, sun_airmass, redband, airmass, path_is_normalised):
-        """Correct the reflectances of one block of data."""
+    def _normalise_and_scale_path(path, sun_zenith, sun_airmass, surface_height, airmass, path_is_normalised,
+                                  out_dtype):
+        """Get the path as it is in the observations of one block of data: for their air mass and surface height."""
         if not path_is_normalised:
             if sun_airmass is None:
                 sun_airmass = AIRMASS_FUNCTIONS[airmass](np.cos(np.deg2rad(sun_zenith)))
             path = path * sun_airmass
+        if surface_height is not None:
+            path = path * atm_transmittance.pressure_ratio(surface_height)
+        return path.astype(out_dtype, copy=False)
+
+    @staticmethod
+    def _correct_reflectance(refl, path, redband):
+        """Correct the reflectances of one block of data."""
         if redband is not None:
             path = _bright_blend_weight(redband) * path
         return (refl - path).astype(refl.dtype, copy=False)
@@ -519,13 +535,16 @@ def _as_one_array_type(**arrays):
 def _call_on_blocks(func, first, *args, **kwargs):
     """Call a function on the blocks of dask arrays, or directly on other arrays.
 
-    The result has the dtype and the chunks of the first argument.
+    The result has the chunks of the first argument, and the dtype that the
+    function gets as an ``out_dtype`` keyword argument or else that of the first
+    argument.
 
     """
     if da is None or not isinstance(first, da.Array):
         return func(first, *args, **kwargs)
+    dtype = kwargs.get("out_dtype", first.dtype)
     return da.map_blocks(func, first, *args, **kwargs,
-                         meta=np.array((), dtype=first.dtype), dtype=first.dtype, chunks=first.chunks)
+                         meta=np.array((), dtype=dtype), dtype=dtype, chunks=first.chunks)
 
 
 def _get_configured_lut_filename(aerosol_type, atm_type):
