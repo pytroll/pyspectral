@@ -11,6 +11,9 @@ All functions work on scalars, numpy arrays and dask arrays.
 
 """
 
+import functools
+from pathlib import Path
+
 import numpy as np
 
 try:
@@ -178,3 +181,73 @@ def pressure_ratio(surface_height, scale_height=SCALE_HEIGHT):
         return 1.
     res = np.exp(-surface_height / scale_height)
     return _like_input(np.where(np.isnan(res), 1, res), res)
+
+
+#: Number of molecules in a column of one atm-cm (1000 Dobson units) per cm2: Loschmidt's number
+LOSCHMIDT = 2.6867774e19
+
+#: Ozone absorption cross-sections at 293 K between 400 and 900 nm (Serdyuchenko et al., 2014)
+OZONE_CROSS_SECTION_FILE = Path(__file__).parent / "data" / "o3_absorption_cross_section_293K.dat"
+
+
+@functools.lru_cache(maxsize=1)
+def get_ozone_cross_sections():
+    """Get the ozone absorption cross-section spectrum that comes with pyspectral.
+
+    These are the cross-sections of Serdyuchenko et al. (2014) and Gorshelev
+    et al. (2014) at 293 K, from 400 to 900 nm in steps of 1 nm.
+
+    Returns:
+        The wavelengths in micrometers and the cross-sections in cm2 per molecule.
+
+    """
+    wavelength, cross_section = np.loadtxt(OZONE_CROSS_SECTION_FILE, unpack=True)
+    wavelength = wavelength / 1000
+    wavelength.setflags(write=False)
+    cross_section.setflags(write=False)
+    return wavelength, cross_section
+
+
+def ozone_absorption_coefficient(wavelength):
+    """Get the absorption coefficient of ozone in 1 / atm-cm.
+
+    The cross-sections of :func:`get_ozone_cross_sections` are interpolated
+    linearly to the wavelength, and multiplied with Loschmidt's number to
+    get the coefficient per atm-cm of ozone (1 atm-cm is 1000 Dobson units).
+    Wavelengths outside of the table (400 to 900 nm) get a coefficient of zero.
+
+    Args:
+        wavelength: Wavelength in micrometers.
+
+    """
+    table_wavelength, cross_section = get_ozone_cross_sections()
+    return np.interp(wavelength, table_wavelength, cross_section, left=0, right=0) * LOSCHMIDT
+
+
+def band_ozone_absorption_coefficient(wavelength, response, solar_irradiance=None):
+    """Get the absorption coefficient of ozone in 1 / atm-cm for a band.
+
+    The coefficient of :func:`ozone_absorption_coefficient` is averaged over
+    the relative spectral response, weighted with the solar irradiance if given.
+
+    Args:
+        wavelength: Wavelengths of the relative spectral response in micrometers.
+        response: Relative spectral response of the band.
+        solar_irradiance: Optional solar irradiance at the same wavelengths.
+
+    """
+    return band_average(ozone_absorption_coefficient(wavelength), wavelength, response, solar_irradiance)
+
+
+def gas_transmittance(absorption_coefficient, column, airmass):
+    """Get the transmittance of an absorbing gas, exp(-coefficient * column * air mass).
+
+    Args:
+        absorption_coefficient: Absorption coefficient per unit of column,
+            e.g. from :func:`band_ozone_absorption_coefficient` in 1 / atm-cm.
+        column: Vertical column of the gas, e.g. of ozone in atm-cm (0.3 is 300 Dobson units).
+        airmass: Air mass of the path, the sum of the sun and the view air
+            masses for the way down and up.
+
+    """
+    return np.exp(-absorption_coefficient * column * airmass)
