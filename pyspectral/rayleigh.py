@@ -16,6 +16,7 @@ except ImportError:
 
 from geotiepoints.multilinear import MultilinearInterpolator
 
+from pyspectral import atm_transmittance
 from pyspectral.config import get_config
 from pyspectral.rsr_reader import RelativeSpectralResponse
 from pyspectral.utils import (
@@ -98,6 +99,12 @@ LUT_FILES_CONFIG_OPTION = "rayleigh_lut_files"
 
 #: Sun zenith angle in degrees above which :meth:`Rayleigh.get_reflectance` freezes the path of an angle-axis LUT
 DEFAULT_MAX_SUN_ZENITH = 88.0
+
+#: Air masses that :meth:`Rayleigh.get_corrected_reflectance` can compute, as functions of cos(zenith angle)
+AIRMASS_FUNCTIONS = {
+    "li_shibata": atm_transmittance.li_shibata_airmass,
+    "plane": atm_transmittance.plane_parallel_airmass,
+}
 
 
 class RayleighConfigBaseClass(object):
@@ -406,6 +413,64 @@ class Rayleigh(RayleighConfigBaseClass):
             res = res.compute()
         return res
 
+    def get_corrected_reflectance(self, refl, sun_zenith, sat_zenith, azidiff, band_name_or_wavelength, *,
+                                  sun_airmass=None, airmass="li_shibata",
+                                  transmittance=True, ozone_correction=True, elevation=True, spherical_albedo=True,
+                                  redband=None):
+        """Correct top of atmosphere reflectances for the atmosphere.
+
+        Args:
+            refl: Top of atmosphere reflectances in percent, normalised by an air mass.
+            sun_zenith: Sun zenith angles in degrees.
+            sat_zenith: Satellite zenith angles in degrees.
+            azidiff: Sun-satellite azimuth difference angles in degrees.
+            band_name_or_wavelength: Band name, or effective wavelength in micrometers.
+            sun_airmass: The air mass that the reflectances were normalised with.
+            airmass: The air mass to compute when ``sun_airmass`` is not
+                given: "li_shibata" or "plane".
+            transmittance: Not implemented yet, must be False.
+            ozone_correction: Not implemented yet, must be False.
+            elevation: Not implemented yet, must be False.
+            spherical_albedo: Not implemented yet, must be False.
+            redband: Optional reflectances in percent of a red band, to
+                reduce the correction over bright scenes.
+
+        Returns:
+            The corrected reflectances in percent.
+
+        """
+        if airmass not in AIRMASS_FUNCTIONS:
+            raise ValueError(f"Unknown air mass '{airmass}', must be one of {sorted(AIRMASS_FUNCTIONS)}")
+        if transmittance or ozone_correction or elevation or spherical_albedo:
+            raise NotImplementedError("Only the subtraction of the path reflectance is implemented")
+
+        arrays = _as_one_array_type(refl=refl, sun_zenith=sun_zenith, sat_zenith=sat_zenith, azidiff=azidiff,
+                                    sun_airmass=sun_airmass, redband=redband)
+        angles = (arrays["sun_zenith"], arrays["sat_zenith"], arrays["azidiff"])
+        if sun_airmass is None and airmass == "plane":
+            # the plane-parallel normalisation with its limits at low sun, exactly as get_reflectance does it
+            path = self._get_reflectance(self._interp_normalised_refl_by_angles, *angles,
+                                         band_name_or_wavelength, max_sun_zenith=self.max_sun_zenith)
+            path_is_normalised = True
+        else:
+            path = self._get_reflectance(self._interp_path_reflectance_by_angles, *angles, band_name_or_wavelength)
+            path_is_normalised = False
+
+        return _call_on_blocks(self._correct_reflectance, arrays["refl"], path, arrays["sun_zenith"],
+                               arrays["sun_airmass"], arrays["redband"],
+                               airmass=airmass, path_is_normalised=path_is_normalised)
+
+    @staticmethod
+    def _correct_reflectance(refl, path, sun_zenith, sun_airmass, redband, airmass, path_is_normalised):
+        """Correct the reflectances of one block of data."""
+        if not path_is_normalised:
+            if sun_airmass is None:
+                sun_airmass = AIRMASS_FUNCTIONS[airmass](np.cos(np.deg2rad(sun_zenith)))
+            path = path * sun_airmass
+        if redband is not None:
+            path = _bright_blend_weight(redband) * path
+        return (refl - path).astype(refl.dtype, copy=False)
+
     @staticmethod
     def _relax_rayleigh_refl_correction_where_cloudy(redband, rayleigh_refl):
         return np.where(redband < 20., rayleigh_refl,
@@ -424,6 +489,43 @@ class Rayleigh(RayleighConfigBaseClass):
         # For low zenith factor can be greater than one, so we need to clip it into a sensible range.
         factor = np.clip(factor, 0, 1)
         return rayref * factor
+
+
+def _bright_blend_weight(redband):
+    """Get the weight of the correction, going from one at 20 % to zero at 100 % reflectance in the red band."""
+    return np.clip(1 - (redband - 20) / 80, 0, 1)
+
+
+def _as_one_array_type(**arrays):
+    """Make dask arrays of all the arrays if one of them is a dask array, with the chunks of the first dask array.
+
+    Scalars and None are left alone.
+
+    """
+    dask_arrays = [arr for arr in arrays.values() if da is not None and isinstance(arr, da.Array)]
+    if not dask_arrays:
+        return arrays
+    chunks = dask_arrays[0].chunks
+    res = {}
+    for name, arr in arrays.items():
+        if isinstance(arr, da.Array):
+            arr = arr.rechunk(chunks)
+        elif isinstance(arr, np.ndarray) and arr.ndim > 0:
+            arr = da.from_array(arr, chunks=chunks)
+        res[name] = arr
+    return res
+
+
+def _call_on_blocks(func, first, *args, **kwargs):
+    """Call a function on the blocks of dask arrays, or directly on other arrays.
+
+    The result has the dtype and the chunks of the first argument.
+
+    """
+    if da is None or not isinstance(first, da.Array):
+        return func(first, *args, **kwargs)
+    return da.map_blocks(func, first, *args, **kwargs,
+                         meta=np.array((), dtype=first.dtype), dtype=first.dtype, chunks=first.chunks)
 
 
 def _get_configured_lut_filename(aerosol_type, atm_type):
