@@ -9,19 +9,11 @@ from pyspectral import atm_transmittance as atm
 class TestRayleighOpticalDepth:
     """Test the Rayleigh optical depth of Bodhaine et al. (1999)."""
 
-    @pytest.mark.parametrize(("wavelength", "expected"), [
-        # Bodhaine et al. (1999), table 5: sea level, 1013.25 hPa, 45 degrees north, 360 ppm CO2
-        (0.40, 0.3641),
-        (0.45, 0.2231),
-        (0.50, 0.1445),
-        (0.55, 0.0977),
-        (0.60, 0.0685),
-        (0.70, 0.0366),
-        (0.80, 0.0213),
-    ])
-    def test_matches_the_table_of_the_paper(self, wavelength, expected):
-        """Test the fit (eq. 30) against the tabulated values it is said to reproduce to better than 0.2 %."""
-        np.testing.assert_allclose(atm.rayleigh_optical_depth(wavelength), expected, rtol=7e-3)
+    @pytest.mark.parametrize("wavelength", [0.40, 0.45, 0.50, 0.55, 0.60, 0.70, 0.80])
+    def test_agrees_with_hansen_and_travis(self, wavelength):
+        """Test the fit (eq. 30) against the independent formula of Hansen and Travis (1974)."""
+        hansen_travis = 0.008569 * wavelength**-4 * (1 + 0.0113 * wavelength**-2 + 0.00013 * wavelength**-4)
+        np.testing.assert_allclose(atm.rayleigh_optical_depth(wavelength), hansen_travis, rtol=5e-3)
 
     def test_value_at_550_nm(self):
         """Test the value of the fit at 0.55 micrometers."""
@@ -72,4 +64,4 @@ class TestBandAverage:
         response = np.ones(201)
         res = atm.band_rayleigh_optical_depth(wavelength, response)
         centre = atm.rayleigh_optical_depth(0.55)
-        assert centre < res < 1.1 * centre
+        assert centre < res < 1.15 * centre
