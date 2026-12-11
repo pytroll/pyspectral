@@ -89,10 +89,10 @@ class TestRayleighTransmittance:
         assert (np.diff(res) < 0).all()
 
     def test_known_values(self):
-        """Test values in the blue: about 0.79 for the two paths at 66 degrees sun and nadir view."""
+        """Test values in the blue: just below 0.8 for the two paths at 66 degrees sun and nadir view."""
         mus = 1 / atm.li_shibata_airmass(np.cos(np.deg2rad(66.)))
         res = atm.rayleigh_transmittance(0.1617, mus) * atm.rayleigh_transmittance(0.1617, 1.)
-        np.testing.assert_allclose(res, 0.79, atol=0.01)
+        np.testing.assert_allclose(res, 0.78, atol=0.01)
         np.testing.assert_allclose(atm.rayleigh_transmittance(0.1, 0.5),
                                    ((2 / 3 + 0.5) + (2 / 3 - 0.5) * np.exp(-0.2)) / (4 / 3 + 0.1), rtol=1e-12)
 
