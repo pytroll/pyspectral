@@ -23,6 +23,25 @@ download_from_internet: True
 # overrides this setting:
 #download_base_url: https://www.example.com/pyspectral
 
+# The atmospheric correction LUTs exist in two formats. The default ones have
+# zenith secant axes, reaching a sun zenith angle of 87.7 degrees and a
+# satellite zenith angle of 70.5 degrees. For the 'rayleigh_only' aerosol type
+# there is also a LUT with zenith angle axes, reaching 98 and 89 degrees. It is
+# not the default (yet), select it here:
+#rayleigh_lut_versions:
+#  rayleigh_only: v2.0.0
+
+# That version is not published yet, so tell where to download its tarball from
+# (or serve it from your mirror, see download_base_url):
+#rayleigh_lut_urls:
+#  rayleigh_only: https://www.example.com/pyspectral_atm_correction_luts_no_aerosol.tgz
+
+# Alternatively, give LUT files to use instead of the downloaded ones, per
+# aerosol type and atmosphere. No download or version check is done for these:
+#rayleigh_lut_files:
+#  rayleigh_only:
+#    us-standard: /path/to/rayleigh_lut_us-standard.h5
+
 # Everything below this line should not need to be changed!
 # Changes may be done if you want to change the name of the radiance<->Tb LUT filenames,
 # or if you want to store those files in different directories dependning on the platform/sensor.

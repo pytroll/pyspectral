@@ -48,6 +48,14 @@ Rayleigh scattering
        :undoc-members:
        :show-inheritance:
 
+Atmospheric transmittance
+-------------------------
+
+.. automodule:: pyspectral.atm_transmittance
+    :members:
+    :undoc-members:
+    :show-inheritance:
+
 
 Utils
 -----
