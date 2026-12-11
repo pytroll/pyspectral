@@ -56,6 +56,11 @@ calculators build on that:
   interpolated by `rayleigh._multilinear_interpolation`. `get_reflectance` must stay
   bit-identical for the original format; `get_path_reflectance` returns the un-normalised
   path for both. See `doc/rayleigh_correction.rst`.
+  `Rayleigh.get_corrected_reflectance` is the opt-in full correction to a surface-like
+  reflectance (path, surface pressure, ozone, Rayleigh transmittance, spherical albedo). Its
+  physics are the small pure functions of `atm_transmittance.py`; the ozone cross-sections
+  are in `pyspectral/data/o3_absorption_cross_section_293K.dat`. With every term off it
+  must stay equal to the reflectance minus `get_reflectance`.
 - `atm_correction_ir.AtmosphericalCorrection` - old parametric limb-cooling correction.
 
 ### Configuration and downloaded data

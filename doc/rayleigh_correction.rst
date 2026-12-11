@@ -319,6 +319,331 @@ leads to an error message and no download. The tarball is expected to hold the
 file containing ``v2.0.0``. The other aerosol types are not affected by these
 options.
 
+From the top of the atmosphere to the surface: the full correction
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Subtracting the path reflectance removes the light that the atmosphere
+scatters into the view of the satellite, but not what the atmosphere does to
+the light that reaches the surface and comes back. The surface is seen through
+the atmosphere twice, and that leaves imagery too dark, the more so the shorter
+the wavelength, the lower the sun and the lower the ground:
+
+* Rayleigh scattering removes light on the way down and on the way up. In a
+  blue band (VIIRS M3, nadir view) the two-way transmittance is 0.78 at a sun
+  zenith angle of 66 degrees, and 0.54 at 85 degrees.
+* Ozone absorbs in the Chappuis band. In a green band its two-way
+  transmittance is about 0.9 at a sun zenith angle of 66 degrees.
+* The atmosphere is thinner above high ground, so there is less path
+  reflectance to subtract than the LUTs, which are for sea level, tell.
+
+:meth:`~pyspectral.rayleigh.Rayleigh.get_corrected_reflectance` takes these
+into account, and returns a surface-like reflectance instead of the correction
+to subtract:
+
+  >>> from pyspectral.rayleigh import Rayleigh
+  >>> import numpy as np
+  >>> viirs = Rayleigh('NOAA-21', 'viirs', aerosol_type='rayleigh_only')
+  >>> sunz = np.array([30., 66., 80.])
+  >>> satz = np.array([45., 14., 20.])
+  >>> ssadiff = np.array([110., 117., 170.])
+  >>> refl = np.array([12., 6.6, 9.])   # top of atmosphere, in percent
+  >>> red = np.array([8., 4.3, 7.])
+  >>> height = np.array([0., 830., 200.])
+  >>> viirs.get_corrected_reflectance(refl, sunz, satz, ssadiff, 'M4', surface_height=height, redband=red)
+  [10.0726  2.8925  0.4002]
+  >>> refl - viirs.get_reflectance(sunz, satz, ssadiff, 'M4', red)
+  [8.4579 1.9096 0.2315]
+
+It is opt-in: :meth:`~pyspectral.rayleigh.Rayleigh.get_reflectance` and
+:meth:`~pyspectral.rayleigh.Rayleigh.get_path_reflectance` are unchanged.
+
+.. figure:: _static/rayleigh_full_correction_viirs_20261207.jpg
+   :alt: True colour images with the path reflectance subtracted, with the full correction, and with crefl
+   :align: center
+
+   NOAA-21 VIIRS true colour (M5, M4 and M3) over Corsica, Sardinia and
+   Italy on 7 December 2026 at 12:05 UTC, at sun zenith angles of 62 to 71
+   degrees and view zenith angles up to 38 degrees, with the same enhancement (Satpy's ``cira_stretch``) in the three
+   panels. Left: the path reflectance subtracted with
+   :meth:`~pyspectral.rayleigh.Rayleigh.get_reflectance`, as Satpy_'s
+   ``rayleigh_corrected`` modifier does. Middle:
+   :meth:`~pyspectral.rayleigh.Rayleigh.get_corrected_reflectance` with the
+   terrain height of the VIIRS geolocation and 300 Dobson units of ozone.
+   Right: NASA's crefl algorithm as implemented in Satpy. Made with the
+   default ``rayleigh_only`` LUT (version 1.0.1) from the SDR granules listed
+   under `Data of the example`_.
+
+The steps of the correction
++++++++++++++++++++++++++++
+
+The input is the top of atmosphere reflectance :math:`\rho_{TOA}` in percent,
+normalised with a sun air mass :math:`m_s`. All the terms are small functions
+of :mod:`pyspectral.atm_transmittance`.
+
+1. **Air masses.** :math:`m_s` for the sun and :math:`m_v` for the view. The
+   default is the air mass of Li and Shibata (2006), which is within 1 % of
+   :math:`1/\cos\theta` up to 70 degrees and stays finite at the horizon:
+
+   .. math::
+
+       m(\cos\theta) = \frac{24.35}{2 \cos\theta + \sqrt{498.5225 \cos^2\theta + 1}}
+
+   with :math:`\cos\theta` clipped to the range 0 to 1, so that it is constant
+   (24.35) beyond 90 degrees. The plane-parallel air mass
+   :math:`1/\cos\theta` can be chosen with ``airmass="plane"``. The air masses
+   can also be given (``sun_airmass``, ``sat_airmass``): do so for the sun air
+   mass when the reflectances were normalised with one, so that it is exactly
+   the same. :math:`\mu = 1/m` is used in the transmittances below.
+
+2. **Surface pressure.** The pressure at a surface at the height :math:`h`,
+   relative to sea level, is :math:`p = e^{-h / 8000 m}`. Unknown heights are
+   taken as sea level.
+
+3. **Rayleigh optical depth.** :math:`\tau = \tau_0 p`, where the optical
+   depth at sea level :math:`\tau_0` is that of Bodhaine et al. (1999, their
+   equation 30, with the wavelength in micrometers):
+
+   .. math::
+
+       \tau_B(\lambda) = 0.0021520 \, \frac{1.0455996 - 341.29061 \lambda^{-2} - 0.90230850 \lambda^2}
+                                            {1 + 0.0027059889 \lambda^{-2} - 85.968563 \lambda^2}
+
+   averaged over the band, weighted with its relative spectral response and
+   the solar irradiance, so no constants per sensor are needed. For the narrow
+   VIIRS bands that is within 0.4 % of the value at the central wavelength. For
+   VIIRS on
+   NOAA-21 it gives 0.1582 (M3), 0.0937 (M4) and 0.0433 (M5), where crefl has
+   0.1618, 0.0974 and 0.0435.
+
+4. **Path reflectance.** The path reflectance of the LUT without air mass
+   normalisation (:meth:`~pyspectral.rayleigh.Rayleigh.get_path_reflectance`),
+   times :math:`m_s` and :math:`p`.
+
+5. **Ozone.** The two-way transmittance of an ozone column :math:`U` in
+   atm-cm (1 atm-cm is 1000 Dobson units, the default is 0.3) is
+
+   .. math::
+
+       t_{gas} = e^{-k_{O_3} U (m_s + m_v)}
+
+   The absorption coefficient :math:`k_{O_3}` is the absorption cross-section
+   of ozone times Loschmidt's number (:math:`2.6868 \cdot 10^{19}` molecules
+   per :math:`cm^3`), averaged over the band like the optical depth. The
+   average matters here, as the absorption varies within a band: it is 1 to
+   9 % larger than the value at the effective wavelength of these bands. For
+   VIIRS on NOAA-21 it is 0.0222 (M3), 0.0965 (M4) and 0.0450 (M5) per atm-cm;
+   crefl has 0.0178, 0.0853 and 0.0433. The cross-sections are those of
+   `Serdyuchenko et al. (2014)`_ and `Gorshelev et al. (2014)`_ at 293 K, see
+   `The ozone cross-sections`_.
+
+6. **Ozone in the path of the LUT.** The LUTs were computed with libRadtran
+   for an atmosphere with ozone, so their path reflectance has the absorption
+   by the ozone column :math:`U_{LUT}` of that atmosphere in it. The path is
+   brought to the ozone column of the observations:
+
+   .. math::
+
+       \rho_{path} = \rho_{LUT} \, m_s \, p \, e^{k_{O_3} (U_{LUT} - U) (m_s + m_v)}
+
+   so it is unchanged when the two columns are the same. :math:`U_{LUT}` is
+   read from the ``ozone_column`` attribute (in Dobson units) of the LUT
+   file. The LUT files do not have it at the time of writing, and then 0.380
+   atm-cm is assumed (:data:`pyspectral.rayleigh.DEFAULT_LUT_OZONE_COLUMN`):
+   the spectral shape of the path of the expanded ``rayleigh_only`` LUT fits
+   375 to 385 Dobson units, where the US standard profile has about 345. It
+   can be given with ``lut_ozone``.
+
+7. **Gas transmittance.** :math:`x = (\rho_{TOA} - \rho_{path}) / 100 / t_{gas}`
+
+8. **Rayleigh transmittance.** The total (direct and diffuse) transmittance of
+   6S and crefl (Vermote et al., 1997), for the way down and the way up:
+
+   .. math::
+
+       T(\tau, \mu) = \frac{(2/3 + \mu) + (2/3 - \mu) e^{-\tau / \mu}}{4/3 + \tau}
+       \qquad x \leftarrow \frac{x}{T(\tau, \mu_s) T(\tau, \mu_v)}
+
+9. **Spherical albedo.** Light reflected by the surface is partly scattered
+   back to it by the atmosphere. With the spherical albedo of 6S and crefl
+   (``csalbr``):
+
+   .. math::
+
+       S(\tau) = \frac{3\tau - E_3(\tau) (4 + 2\tau) + 2 e^{-\tau}}{4 + 3\tau}
+       \qquad x \leftarrow \frac{x}{1 + x S(\tau)}
+
+   where the exponential integral :math:`E_3(\tau) = (e^{-\tau} (1 - \tau) +
+   \tau^2 E_1(\tau)) / 2` is from the polynomial approximation of :math:`E_1`
+   that crefl uses.
+
+10. The corrected reflectance in percent is :math:`\rho = 100 x`.
+
+11. **Bright scenes.** If a red band is given (``redband``, normalised like the
+    reflectances), the correction is faded out over bright scenes, with the
+    rule that :meth:`~pyspectral.rayleigh.Rayleigh.get_reflectance` has for its
+    ``redband``: with :math:`w` going from 1 at 20 % to 0 at 100 % in the red
+    band, the result is :math:`w \rho + (1 - w) \rho_{TOA}`.
+
+Each of the terms can be switched off: ``transmittance=False`` (step 8),
+``ozone_correction=False`` (steps 5 to 7), ``elevation=False`` (step 2),
+``spherical_albedo=False`` (step 9), and no ``redband`` (step 11). With all of
+them off the result is the reflectance minus the path reflectance, and with
+``airmass="plane"`` it is then identical to subtracting what
+:meth:`~pyspectral.rayleigh.Rayleigh.get_reflectance` returns, including its
+limits at low sun:
+
+  >>> only_path = dict(transmittance=False, ozone_correction=False, elevation=False, spherical_albedo=False)
+  >>> viirs.get_corrected_reflectance(refl, sunz, satz, ssadiff, 'M4', airmass="plane", redband=red, **only_path)
+  [8.4579 1.9096 0.2315]
+
+``return_path=True`` returns the path reflectance of step 6 as well, for
+example to blend the correction out towards the terminator. The band optical
+depth and ozone absorption coefficient are available from
+:meth:`~pyspectral.rayleigh.Rayleigh.get_rayleigh_optical_depth` and
+:meth:`~pyspectral.rayleigh.Rayleigh.get_ozone_absorption_coefficient`. A
+wavelength in micrometers can be given instead of a band name, as elsewhere,
+and the spectral values at that wavelength are then used. Outside of the
+wavelength range of the LUT (400 to 800 nm) there is no path reflectance to
+subtract, but the other terms still apply.
+
+What is not corrected: aerosols (also not with a LUT for an aerosol type, since
+the transmittance and the spherical albedo are those of the molecules only),
+and absorption by water vapour and other gases. The result is therefore too
+bright in hazy air and at large view angles, compared to a surface reflectance
+product that corrects for aerosols.
+
+Comparison with crefl and NOAA's surface reflectance
+++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+For the scene of the figure above, the medians over cloud free pixels of some
+regions are, in percent for the bands M5 / M4 / M3:
+
+=================  ==========  ===========  ==================  ==================  ==================  ==================
+Region             Sun zenith  View zenith  Path subtracted     Full correction     crefl               NOAA surface refl.
+=================  ==========  ===========  ==================  ==================  ==================  ==================
+Corsica (830 m)    66          14           2.0 / 1.9 / 0.5     2.4 / 2.8 / 1.6     2.6 / 3.0 / 2.0     2.0 / 2.4 / 1.1
+Sardinia (470 m)   64          19           3.1 / 3.1 / 1.1     3.5 / 4.2 / 2.0     3.7 / 4.4 / 2.4     3.4 / 4.2 / 2.0
+Po valley (40 m)   69          2            6.8 / 6.0 / 4.5     7.6 / 7.7 / 5.9     7.7 / 7.7 / 6.2     6.0 / 6.0 / 3.4
+Apulia (180 m)     66          25           7.9 / 7.3 / 6.0     8.9 / 9.4 / 8.0     8.9 / 8.9 / 7.4     7.0 / 7.0 / 4.2
+Spain (800 m)      62          63           9.1 / 7.0 / 4.6     10.7 / 10.0 / 7.9   10.9 / 9.8 / 7.8    9.6 / 8.2 / 5.8
+Tyrrhenian Sea     65          6            1.5 / 2.0 / 2.8     1.6 / 2.3 / 3.6     1.7 / 2.4 / 3.9     0.8 / 1.4 / 2.5
+=================  ==========  ===========  ==================  ==================  ==================  ==================
+
+Here the reflectances of the SDR, which are normalised with
+:math:`1/\cos\theta_0`, were normalised with the air mass of Li and Shibata
+instead for the full correction (a difference of 0.5 % at these sun zenith
+angles), with 0.3 atm-cm of ozone and the terrain height of the VIIRS
+geolocation. crefl is ``satpy.modifiers._crefl_utils`` with the same heights
+and its own 0.285 atm-cm of ozone. NOAA's surface reflectance is the
+operational VIIRS product, which also corrects for aerosols and is therefore
+lower, most of all in hazy air (the Po valley).
+
+The full correction is within 0.2 % in reflectance of crefl in the red band.
+In the green and the blue band it differs more at small view angles: it is 0.2
+to 0.5 % lower than crefl west of the satellite track (Corsica, Sardinia, the
+sea), and up to 0.5 % (green) and 0.7 % (blue) higher east of it (Apulia).
+That difference is in the path reflectance of the default LUT, not in the terms
+described here: the LUT has no node between view zenith angles of 0 and 36.9
+degrees, and since the path does not depend on the azimuth at nadir, the linear
+interpolation in the secant leaves too little of its azimuth dependence in
+between. Against crefl's own Rayleigh path for the blue band at a sun zenith
+angle of 66 degrees, the path of the LUT (with the ozone absorption taken out)
+is within 1 to 5 % at the nodes at 0 and 36.9 degrees, but goes from 9 % lower
+to 11 % higher with the azimuth at view zenith angles of 14 and 25 degrees. A
+LUT with a dense angle grid, like the expanded ``rayleigh_only`` LUT in `The
+angle format of the LUT files`_, should not have that problem; it was not
+available for this comparison.
+
+With the path reflectance taken out of the comparison (a LUT made to hold
+crefl's path), the other terms give the corrected reflectances of crefl within
+0.3 % (M5), 1.2 % (M4) and 0.5 % (M3) of their value at a sun zenith angle of
+60 degrees; that is a test in the test suite.
+
+.. _`Data of the example`:
+
+The data of the example are public, on NOAA's Open Data Dissemination bucket
+for NOAA-21. Reflectances (``Reflectance`` in the M3, M4 and M5 SDR files),
+angles and terrain height (GMTCO files) of the four granules starting at
+12:04:15, 12:05:41, 12:07:07 and 12:08:31 UTC:
+
+* `SVM03_j02_d20261207_t1204157_e1205404_b21114_c20261207122613955000_oebc_ops.h5 <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS-M3-SDR/2026/12/07/SVM03_j02_d20261207_t1204157_e1205404_b21114_c20261207122613955000_oebc_ops.h5>`__
+* `SVM03_j02_d20261207_t1205416_e1207063_b21114_c20261207122703802000_oebc_ops.h5 <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS-M3-SDR/2026/12/07/SVM03_j02_d20261207_t1205416_e1207063_b21114_c20261207122703802000_oebc_ops.h5>`__
+* `SVM03_j02_d20261207_t1207075_e1208304_b21114_c20261207122655920000_oebc_ops.h5 <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS-M3-SDR/2026/12/07/SVM03_j02_d20261207_t1207075_e1208304_b21114_c20261207122655920000_oebc_ops.h5>`__
+* `SVM03_j02_d20261207_t1208317_e1209563_b21114_c20261207122710063000_oebc_ops.h5 <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS-M3-SDR/2026/12/07/SVM03_j02_d20261207_t1208317_e1209563_b21114_c20261207122710063000_oebc_ops.h5>`__
+* `SVM04_j02_d20261207_t1204157_e1205404_b21114_c20261207122615338000_oebc_ops.h5 <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS-M4-SDR/2026/12/07/SVM04_j02_d20261207_t1204157_e1205404_b21114_c20261207122615338000_oebc_ops.h5>`__
+* `SVM04_j02_d20261207_t1205416_e1207063_b21114_c20261207122705153000_oebc_ops.h5 <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS-M4-SDR/2026/12/07/SVM04_j02_d20261207_t1205416_e1207063_b21114_c20261207122705153000_oebc_ops.h5>`__
+* `SVM04_j02_d20261207_t1207075_e1208304_b21114_c20261207122657321000_oebc_ops.h5 <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS-M4-SDR/2026/12/07/SVM04_j02_d20261207_t1207075_e1208304_b21114_c20261207122657321000_oebc_ops.h5>`__
+* `SVM04_j02_d20261207_t1208317_e1209563_b21114_c20261207122711451000_oebc_ops.h5 <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS-M4-SDR/2026/12/07/SVM04_j02_d20261207_t1208317_e1209563_b21114_c20261207122711451000_oebc_ops.h5>`__
+* `SVM05_j02_d20261207_t1204157_e1205404_b21114_c20261207122616909000_oebc_ops.h5 <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS-M5-SDR/2026/12/07/SVM05_j02_d20261207_t1204157_e1205404_b21114_c20261207122616909000_oebc_ops.h5>`__
+* `SVM05_j02_d20261207_t1205416_e1207063_b21114_c20261207122706377000_oebc_ops.h5 <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS-M5-SDR/2026/12/07/SVM05_j02_d20261207_t1205416_e1207063_b21114_c20261207122706377000_oebc_ops.h5>`__
+* `SVM05_j02_d20261207_t1207075_e1208304_b21114_c20261207122658567000_oebc_ops.h5 <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS-M5-SDR/2026/12/07/SVM05_j02_d20261207_t1207075_e1208304_b21114_c20261207122658567000_oebc_ops.h5>`__
+* `SVM05_j02_d20261207_t1208317_e1209563_b21114_c20261207122713020000_oebc_ops.h5 <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS-M5-SDR/2026/12/07/SVM05_j02_d20261207_t1208317_e1209563_b21114_c20261207122713020000_oebc_ops.h5>`__
+* `GMTCO_j02_d20261207_t1204157_e1205404_b21114_c20261207122405783000_oebc_ops.h5 <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS-MOD-GEO-TC/2026/12/07/GMTCO_j02_d20261207_t1204157_e1205404_b21114_c20261207122405783000_oebc_ops.h5>`__
+* `GMTCO_j02_d20261207_t1205416_e1207063_b21114_c20261207122456594000_oebc_ops.h5 <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS-MOD-GEO-TC/2026/12/07/GMTCO_j02_d20261207_t1205416_e1207063_b21114_c20261207122456594000_oebc_ops.h5>`__
+* `GMTCO_j02_d20261207_t1207075_e1208304_b21114_c20261207122456359000_oebc_ops.h5 <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS-MOD-GEO-TC/2026/12/07/GMTCO_j02_d20261207_t1207075_e1208304_b21114_c20261207122456359000_oebc_ops.h5>`__
+* `GMTCO_j02_d20261207_t1208317_e1209563_b21114_c20261207122456521000_oebc_ops.h5 <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS-MOD-GEO-TC/2026/12/07/GMTCO_j02_d20261207_t1208317_e1209563_b21114_c20261207122456521000_oebc_ops.h5>`__
+
+and for the comparison the surface reflectance product of the first three:
+
+* `SurfRefl_v1r3_n21_s202612071204157_e202612071205404_c202612071242430.nc <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS_SurfaceReflectance_EDR/2026/12/07/SurfRefl_v1r3_n21_s202612071204157_e202612071205404_c202612071242430.nc>`__
+* `SurfRefl_v1r3_n21_s202612071205416_e202612071207063_c202612071245360.nc <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS_SurfaceReflectance_EDR/2026/12/07/SurfRefl_v1r3_n21_s202612071205416_e202612071207063_c202612071245360.nc>`__
+* `SurfRefl_v1r3_n21_s202612071207075_e202612071208304_c202612071245400.nc <https://noaa-nesdis-n21-pds.s3.amazonaws.com/VIIRS_SurfaceReflectance_EDR/2026/12/07/SurfRefl_v1r3_n21_s202612071207075_e202612071208304_c202612071245400.nc>`__
+
+The ozone cross-sections
+++++++++++++++++++++++++
+
+The file ``pyspectral/data/o3_absorption_cross_section_293K.dat`` has the
+absorption cross-sections of ozone at 293 K from 400 to 900 nm in steps of 1 nm
+(vacuum wavelengths), in :math:`cm^2` per molecule. It was reduced, by averaging
+over 1 nm, from the high resolution laboratory spectra of the Molecular
+Spectroscopy Lab of the Institute of Environmental Physics of the University of
+Bremen (`IUP Bremen ozone cross-sections`_, file
+``serdyuchenkogorshelev5digits.dat`` of 2012), which are described in
+`Gorshelev et al. (2014)`_ and `Serdyuchenko et al. (2014)`_. Both papers are
+published under the Creative Commons Attribution 3.0 License. The web page of
+the data states no licence of its own; it asks to be contacted in case of
+questions. Wavelengths outside of the table get no ozone absorption.
+
+The cross-sections in the Chappuis band depend little on temperature: with
+those at 223 K, closer to the temperature of the ozone layer, the coefficients
+of the VIIRS bands would be 4 % lower in the blue (M3), 0.2 % lower in the
+green (M4) and 3 % lower in the red (M5).
+
+Open questions
+++++++++++++++
+
+* The ozone column of the atmospheres of the LUTs is not recorded in the LUT
+  files. The 0.380 atm-cm assumed here is from a fit and should be replaced by
+  the ``ozone_column`` attribute in the files, from the libRadtran setup that
+  was used.
+* The licence of the ozone cross-section data is not stated by its source, see
+  above.
+
+References
+++++++++++
+
+* Bodhaine, B. A., Wood, N. B., Dutton, E. G. and Slusser, J. R. (1999): On
+  Rayleigh optical depth calculations. J. Atmos. Oceanic Technol., 16,
+  1854-1861.
+* Li, J. and Shibata, K. (2006): On the effective solar pathlength. J. Atmos.
+  Sci., 63, 1365-1373.
+* Vermote, E. F., Tanré, D., Deuzé, J. L., Herman, M. and Morcrette, J.-J.
+  (1997): Second simulation of the satellite signal in the solar spectrum, 6S:
+  an overview. IEEE Trans. Geosci. Remote Sens., 35, 675-686.
+* crefl, the corrected reflectance algorithm of the MODIS Rapid Response
+  project (NASA), version 1.7.1, as implemented in ``satpy.modifiers._crefl_utils``.
+* Gorshelev, V., Serdyuchenko, A., Weber, M., Chehade, W. and Burrows, J. P.
+  (2014): High spectral resolution ozone absorption cross-sections - Part 1:
+  Measurements, data analysis and comparison with previous measurements around
+  293 K. Atmos. Meas. Tech., 7, 609-624.
+* Serdyuchenko, A., Gorshelev, V., Weber, M., Chehade, W. and Burrows, J. P.
+  (2014): High spectral resolution ozone absorption cross-sections - Part 2:
+  Temperature dependence. Atmos. Meas. Tech., 7, 625-636.
+
+.. _`Gorshelev et al. (2014)`: https://doi.org/10.5194/amt-7-609-2014
+.. _`Serdyuchenko et al. (2014)`: https://doi.org/10.5194/amt-7-625-2014
+.. _`IUP Bremen ozone cross-sections`: https://www.iup.uni-bremen.de/gruppen/molspec/databases/referencespectra/o3spectra2011/index.html
+
 .. _Satpy: http://www.github.com/pytroll/satpy
 .. _zenodo: https://doi.org/10.5281/zenodo.1288441
 .. _`scientific paper`: https://doi.org/10.3390/rs10040560

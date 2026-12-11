@@ -480,32 +480,83 @@ class Rayleigh(RayleighConfigBaseClass):
                                   sun_airmass=None, sat_airmass=None, airmass="li_shibata", surface_height=None,
                                   ozone=0.300, lut_ozone=None, transmittance=True, ozone_correction=True,
                                   elevation=True, spherical_albedo=True, redband=None, return_path=False):
-        """Correct top of atmosphere reflectances for the atmosphere.
+        r"""Correct top of atmosphere reflectances for the Rayleigh atmosphere, to get surface-like reflectances.
+
+        Where subtracting :meth:`get_reflectance` only takes the atmospheric
+        path reflectance away, this also undoes what the atmosphere does to
+        the light on its way down to the surface and up to the satellite.
+        With :math:`m_s` and :math:`m_v` the sun and view air masses,
+        :math:`\mu = 1 / m`, :math:`p = e^{-h / 8000 m}` the pressure at
+        the surface relative to sea level, :math:`\tau = \tau_0 p` the
+        Rayleigh optical depth and :math:`U` the ozone column:
+
+        .. math::
+
+            \rho_{path} &= \rho_{LUT} m_s p \, e^{k_{O_3} (U_{LUT} - U) (m_s + m_v)}
+
+            x &= \frac{\rho_{TOA} - \rho_{path}}{e^{-k_{O_3} U (m_s + m_v)} \, T(\tau, \mu_s) \, T(\tau, \mu_v)}
+
+            \rho &= \frac{x}{1 + x S(\tau)}
+
+        with the transmittance :math:`T`, the spherical albedo :math:`S`
+        and the other terms from :mod:`pyspectral.atm_transmittance`, and
+        :math:`\rho_{LUT}` the path reflectance without air mass
+        normalisation of :meth:`get_path_reflectance`. Every term can be
+        switched off. With all of them off and no surface height the result
+        is the reflectance minus the path reflectance, and with
+        ``airmass="plane"`` it is identical to subtracting
+        :meth:`get_reflectance` from the reflectance.
+
+        Dask arrays stay lazy, the result has the dtype of the reflectances.
+        Aerosols and absorption by other gases than ozone are not corrected.
 
         Args:
-            refl: Top of atmosphere reflectances in percent, normalised by an air mass.
+            refl: Top of atmosphere reflectances in percent, normalised with
+                the sun air mass :math:`m_s`.
             sun_zenith: Sun zenith angles in degrees.
             sat_zenith: Satellite zenith angles in degrees.
             azidiff: Sun-satellite azimuth difference angles in degrees.
-            band_name_or_wavelength: Band name, or effective wavelength in micrometers.
-            sun_airmass: The air mass that the reflectances were normalised with.
-            sat_airmass: The air mass of the path to the satellite.
-            airmass: The air mass to compute when ``sun_airmass`` or
-                ``sat_airmass`` is not given: "li_shibata" or "plane".
-            surface_height: Height of the surface in meters, an array or a number.
+            band_name_or_wavelength: Band name, or effective wavelength in
+                micrometers. For a band name, the Rayleigh optical depth and
+                the ozone absorption coefficient are integrated over the
+                spectral response of the band.
+            sun_airmass: The air mass that the reflectances were normalised
+                with. Give it whenever it is at hand, so that it is exactly
+                the same one. If not given, it is computed as ``airmass`` says.
+            sat_airmass: The air mass of the path to the satellite. If not
+                given, it is computed as ``airmass`` says.
+            airmass: The air mass to compute where none is given:
+                "li_shibata" for the one of Li and Shibata (2006), which
+                stays finite at the horizon, or "plane" for
+                1 / cos(zenith angle). With "plane" the path reflectance is
+                that of :meth:`get_reflectance`, including its limit at
+                ``max_sun_zenith``.
+            surface_height: Height of the surface in meters, an array or a
+                number. Invalid (NaN) heights and None are taken as sea level.
+            ozone: Ozone column in atm-cm (0.3 is 300 Dobson units), an
+                array or a number.
+            lut_ozone: Ozone column in atm-cm of the atmosphere that the LUT
+                was computed for. Defaults to :attr:`lut_ozone_column`. The
+                path reflectance of the LUT includes the absorption by that
+                ozone, and is brought to the ozone column of the observations.
             transmittance: Divide by the Rayleigh transmittance on the way down and up.
-            ozone_correction: Not implemented yet, must be False.
-            elevation: Scale the path and the optical depth with the
-                pressure at the height of the surface.
+            ozone_correction: Correct for the absorption by ozone.
+            elevation: Scale the path reflectance and the optical depth with
+                the pressure at the height of the surface.
             spherical_albedo: Correct for the spherical albedo of the atmosphere.
-            redband: Optional reflectances in percent of a red band, to
-                reduce the correction over bright scenes.
+            redband: Optional reflectances in percent of a red band,
+                normalised like ``refl``, to fade the correction out over
+                bright scenes: it is applied in full up to 20 %, and not at
+                all from 100 %, as :meth:`get_reflectance` does with its
+                ``redband``.
             return_path: Also return the path reflectance that was subtracted.
 
         Returns:
             The corrected reflectances in percent. With ``return_path`` a
-            tuple of these and the path reflectance in percent, normalised
-            with the sun air mass and scaled to the height of the surface.
+            tuple of these and the path reflectance :math:`\rho_{path}` in
+            percent: normalised with the sun air mass, scaled to the height
+            of the surface and with the ozone absorption of the
+            observations, and before the fading over bright scenes.
 
         """
         if airmass not in AIRMASS_FUNCTIONS:
