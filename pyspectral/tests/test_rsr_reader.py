@@ -48,6 +48,7 @@ RESULT_WVN_RSR = np.array([2529.38232422,  2533.8840332,  2540.390625,  2546.814
                            2719.94970703,  2727.43554688,  2734.8605957,  2742.37988281,
                            2749.9831543,  2757.48510742,  2765.21142578,  2768.24291992], dtype=np.float32)
 
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -74,8 +75,8 @@ def test_convert(tmp_path):
     with mock_rsr(rsr_dir=tmp_path, return_value=return_value):
         test_rsr = RelativeSpectralResponse("EOS-Aqua", "modis")
         test_rsr.convert()
-        np.testing.assert_allclose(test_rsr.rsr["20"]["det-1"]["central_wavenumber"], 2647.397, atol=1e-3) # noqa: E501
-        np.testing.assert_allclose(test_rsr.rsr["20"]["det-1"][WAVE_NUMBER], RESULT_WVN_RSR, 5) # noqa: E501
+        np.testing.assert_allclose(test_rsr.rsr["20"]["det-1"]["central_wavenumber"], 2647.397, atol=1e-3)  # noqa: E501
+        np.testing.assert_allclose(test_rsr.rsr["20"]["det-1"][WAVE_NUMBER], RESULT_WVN_RSR, 5)  # noqa: E501
         assert test_rsr._wavespace == WAVE_NUMBER
 
         with pytest.raises(NotImplementedError):
@@ -163,7 +164,7 @@ def test_metadata_from_hdf5_with_filename(tmp_path, caplog):
     for band_name, band_cwl in zip(band_names, band_central_wvl):
         assert test_rsr.rsr[band_name]["det-1"]["central_wavelength"] == band_cwl
         # scaling and unscaling causes small differences in wavelength to not be *exactly* equal
-        np.testing.assert_almost_equal(test_rsr.rsr[band_name]["det-1"]["wavelength"], (wvl + band_cwl)) # noqa: E501
+        np.testing.assert_almost_equal(test_rsr.rsr[band_name]["det-1"]["wavelength"], (wvl + band_cwl))  # noqa: E501
         np.testing.assert_equal(test_rsr.rsr[band_name]["det-1"]["response"], response)
 
 
