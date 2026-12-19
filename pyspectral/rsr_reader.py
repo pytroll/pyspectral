@@ -295,11 +295,17 @@ def _get_platform_name(h5f):
 def _get_instrument(h5f, platform_name):
     """Get the instrument name."""
     try:
-        instrument = convert2str(h5f.attrs['sensor'])
+        return convert2str(h5f.attrs['sensor'])
     except KeyError:
-        LOG.warning("No sensor name specified in HDF5 file")
         instrument = INSTRUMENTS.get(platform_name)
-    return instrument
+        if isinstance(instrument, list):
+            LOG.warning("No sensor name specified in HDF5 file for %s with instruments %s", platform_name, instrument)
+        if instrument is None:
+            raise ValueError(
+                f"Cannot determine the instrument for RSR file {h5f.filename}: "
+                f"no sensor name is specified and platform {platform_name!r} is unknown."
+            ) from None
+        return instrument
 
 
 def _get_relative_spectral_responses(h5f, band_names: list[str]) -> dict[str, dict[str, RSRResponseDict]]:
