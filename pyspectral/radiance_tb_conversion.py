@@ -272,7 +272,7 @@ class SeviriRadTbConverter(RadTbConverter):
     def radiance2tb(self, rad):
         """Get the Tb from the radiance using the simple non-linear regression method.
 
-        rad: Radiance in units = 'mW/m^2 sr^-1 (cm^-1)^-1'
+        rad: Radiance in SI units = 'W/m^2 sr^-1 (m^-1)^-1'
 
         """
         #
