@@ -16,6 +16,7 @@ The following people have made contributions to this project:
 - [Simon R. Proud (simonrp84)](https://github.com/simonrp84)
 - [Martin Raspaud (mraspaud)](https://github.com/mraspaud)
 - [Ronald Scheirer](https://github.com/)
+- [Mohd Shahvez (mrorobot)](https://github.com/mrorobot)
 - [Xin Zhang (zxdawn)](https://github.com/zxdawn)
 - [Rolf Helge Pfeiffer](https://github.com/HelgeCPH)
 - [Antonio Valentino](https://github.com/avalentino)

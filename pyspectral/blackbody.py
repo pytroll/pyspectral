@@ -55,7 +55,8 @@ def blackbody_wn_rad2temp(wavenumber, radiance):
 
     """
     with np.errstate(divide='ignore', invalid='ignore'):
-        return PLANCK_C1 * wavenumber / np.log((PLANCK_C2 * wavenumber**3) / radiance + 1.0)
+        # A floating exponent prevents integer overflow before the multiplication.
+        return PLANCK_C1 * wavenumber / np.log((PLANCK_C2 * wavenumber**3.0) / radiance + 1.0)
 
 
 def planck(wave, temperature, wavelength=True):
@@ -87,7 +88,8 @@ def planck(wave, temperature, wavelength=True):
         nom = PLANCK_C2 / wave ** 5
         arg1 = PLANCK_C1 / wave
     else:
-        nom = PLANCK_C2 * wave ** 3
+        # Cube integer wavenumbers in floating point, as in blackbody_wn_rad2temp.
+        nom = PLANCK_C2 * wave ** 3.0
         arg1 = PLANCK_C1 * wave
 
     with np.errstate(divide='ignore', invalid='ignore'):
