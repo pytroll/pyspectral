@@ -23,6 +23,22 @@ __unittest = True
 class TestBlackbody:
     """Unit testing the blackbody function."""
 
+    @pytest.mark.parametrize("dtype, wn, temperature", [
+        (np.int32, 100_000, 290.0),
+        (np.int64, 2_200_000, 5800.0),
+    ])
+    def test_integer_wavenumbers(self, dtype, wn, temperature):
+        """Check that integer wavenumbers do not overflow when cubed in either direction."""
+        wavenumbers = np.array([wn], dtype=dtype)
+        temperatures = np.array([temperature])
+        reference = blackbody_wn(wavenumbers.astype(np.float64), temperatures)
+
+        calculated = blackbody_wn(wavenumbers, temperatures)
+        recovered = blackbody_wn_rad2temp(wavenumbers, reference)
+
+        np.testing.assert_allclose(calculated, reference)
+        np.testing.assert_allclose(recovered, temperatures[:, None])
+
     def test_blackbody(self):
         """Calculate the blackbody radiation from wavelengths and temperatures."""
         wavel = 11. * 1E-6
